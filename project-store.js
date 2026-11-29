@@ -1,0 +1,80 @@
+// Local, deterministic Markdown workbench. No model, Git, shell, or network access.
+import * as fs from 'node:fs/promises';
+import { constants } from 'node:fs';
+import path from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+
+const META = 'DSH_WORK_FOLLOW', CONFIG = 'workfollow.json', DOC = 'document-rules.md';
+const NAMES = ['方案分析','代码实现','代码验收','代码提交'];
+const RULES = NAMES.map((_,i) => `stage-${i+1}.md`);
+const FILES = [CONFIG,...RULES];
+const DEFAULT_MODELS = Array(4).fill('local:template');
+const DEFAULT_RULES = ['逐项澄清需求，列出实施步骤与可验证的验收标准。','仅按已批准范围描述实现，列出改动与需要复核的部分。','按已批准的验收项记录证据，区分通过、失败和待人工确认。依据实际代码提炼模块职责、接口、关键流程和实现约束，供后续开发参考；不把待验证行为写成现状，不覆盖已有文档。','列出提交说明及变更摘要；本工作台不实际提交。'];
+const MAX_RULE=64*1024, MAX_BODY=256*1024;
+const pending = new Map();
+function fail(msg){throw new Error(msg)}
+function text(v,max,tag,empty=true){if(typeof v!=='string'||Buffer.byteLength(v)>max||v.includes('\0')||(!empty&&!v.trim()))fail(`${tag}为空、包含空字符或超过大小限制。`);return v}
+function plain(v){return v!==null&&typeof v==='object'&&!Array.isArray(v)}
+function segments(v){text(v,420,'输出目录',false);if(/^[\\/]|[:\x00-\x1f<>"|?*]/.test(v))fail('输出目录必须是项目内的相对路径。');const s=v.split(/[\\/]/);if(s.length>16||s.some(x=>!x||x.startsWith('.')||/[. ]$/.test(x)||x.length>100||/^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(x)))fail('输出目录包含不安全的路径片段。');if(s[0].toLowerCase()===META.toLowerCase()&&(s.length===1||FILES.some(f=>f.toLowerCase()===s[1].toLowerCase())))fail('输出目录不能占用工作流配置路径。');return s}
+const same=(a,b)=>path.relative(a,b)==='';
+async function stat(p){try{return await fs.lstat(p)}catch(e){if(e.code==='ENOENT')return null;throw e}}
+async function dirOK(p){const st=await stat(p);if(!st||!st.isDirectory()||st.isSymbolicLink()||!same(await fs.realpath(p),p))fail('项目或子目录不存在、不是普通目录，或经过了链接：'+p);return p}
+async function rootOf(d){text(d,2048,'项目目录',false);if(!path.isAbsolute(d)||d.split(/[\\/]/).includes('..')||(/^\\\\/.test(d))||(process.platform==='win32'&&!/^[a-z]:[\\/]/i.test(d)))fail('请选择本地项目绝对路径。');const root=path.resolve(d),volume=path.parse(root).root;if(root===volume)fail('不能选择磁盘根目录。');let p=volume;for(const part of path.relative(volume,root).split(path.sep)){p=path.join(p,part);await dirOK(p)}return root}
+async function tree(root,parts,create){let p=root;await dirOK(root);for(const x of parts){p=path.join(p,x);if(!await stat(p)){if(!create)return null;try{await fs.mkdir(p,{mode:0o700})}catch(e){if(e.code!=='EEXIST')throw e}}await dirOK(p)}return p}
+async function readOne(p,limit){await dirOK(path.dirname(p));const initial=await stat(p);if(!initial||!initial.isFile()||initial.isSymbolicLink()||initial.nlink!==1||initial.size>limit)fail('配置文件缺失、过大或不是独占普通文件：'+path.basename(p));const f=await fs.open(p,constants.O_RDONLY|(constants.O_NOFOLLOW||0));try{const actual=await f.stat();if(!actual.isFile()||actual.nlink!==1||actual.dev!==initial.dev||actual.ino!==initial.ino||actual.size>limit)fail('读取时文件发生变化。');const buf=Buffer.alloc(limit+1);let off=0;while(off<buf.length){const {bytesRead}=await f.read(buf,off,buf.length-off,off);if(!bytesRead)break;off+=bytesRead}if(off>limit)fail('文件过大。');try{return new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(buf.subarray(0,off))}catch{fail('配置文件必须为 UTF-8：'+path.basename(p))}}finally{await f.close()}}
+const strip=s=>s.replace(/^\uFEFF/,'');
+const DEFAULT_ARTIFACT_DIR=META+'/output', STAGE_KEYS=RULES.map((_,i)=>'stage-'+(i+1));
+const DESCRIPTIONS=['澄清需求并整理为可审阅的实施方案和验收标准。','对照已批准的方案整理实施任务、改动和验证证据。','核对验收标准与实际实现证据，提炼供后续开发参考的文档。','核对待提交范围，拟写提交标题和说明，不执行 Git 提交。'];
+function config(stages){const json=JSON.stringify({version:2,stages},null,2)+'\n';return text(json,8192,'项目配置',false)}
+function normalizeStages(stages){
+ if(!plain(stages)||Object.keys(stages).length!==4)fail('必须提供四阶段配置。');
+ return Object.fromEntries(STAGE_KEYS.map((key,i)=>{const stage=stages[key];if(!plain(stage)||stage.rulesFile!==RULES[i]||Object.keys(stage).some(k=>!['description','model','rulesFile','artifactDir'].includes(k)))fail('阶段配置无效：'+key);const description=stage.description===undefined?DESCRIPTIONS[i]:text(stage.description,512,key+' 描述',false).trim();return [key,{description,model:text(stage.model,256,'模型',false),rulesFile:RULES[i],artifactDir:stage.artifactDir===null?null:segments(stage.artifactDir).join('/')}]}));
+}
+function legacyStages(c){
+ if(c.documentRulesFile!==DOC||JSON.stringify(c.stageRuleFiles)!==JSON.stringify(RULES)||!Array.isArray(c.models)||c.models.length!==4||Object.keys(c).some(k=>!['version','models','outputDir','stageRuleFiles','documentRulesFile','stageOutputDirs'].includes(k)))fail('旧版工作流配置结构不受支持。');
+ const dirs=c.stageOutputDirs;if(dirs!==undefined&&(!Array.isArray(dirs)||dirs.length!==4))fail('旧版阶段目录配置无效。');
+ return Object.fromEntries(STAGE_KEYS.map((key,i)=>[key,{model:c.models[i],rulesFile:RULES[i],artifactDir:dirs?.[i]??c.outputDir}]));
+}
+function values(v){if(!plain(v)||!Array.isArray(v.rules)||v.rules.length!==4)fail('必须提供四阶段的规则。');const rules=v.rules.map(x=>text(x,MAX_RULE,'阶段规则'));return {stages:normalizeStages(v.stages),rules}}
+async function validateDirs(root,v){for(const dir of new Set(Object.values(v.stages).map(stage=>stage.artifactDir)))if(dir!==null)await tree(root,segments(dir),false)}
+async function readAll(root,meta){const raw=[];for(const [i,f] of FILES.entries())raw.push(await readOne(path.join(meta,f),i?MAX_RULE+3:8192));let c;try{c=JSON.parse(strip(raw[0]))}catch{fail('workfollow.json 不是合法 JSON；已保留原文件。')}if(!plain(c)||![1,2].includes(c.version)||(c.version===2&&Object.keys(c).some(k=>!['version','stages'].includes(k))))fail('workfollow.json 结构或版本不受支持；不会覆盖。');const v=values({stages:c.version===1?legacyStages(c):c.stages,rules:raw.slice(1,5).map(strip)});await validateDirs(root,v);const revision=createHash('sha256').update(JSON.stringify(raw)).digest('hex');return {raw,snapshot:{dir:root,...v,revision}}}
+async function exclusive(file,data){await dirOK(path.dirname(file));const h=await fs.open(file,'wx',0o600);try{await h.writeFile(data,'utf8');await h.sync()}catch(e){await h.close();await fs.unlink(file);throw e}await h.close()}
+function records(v){return [config(v.stages),...v.rules]}
+function defaults(){return {stages:Object.fromEntries(STAGE_KEYS.map((key,i)=>[key,{description:DESCRIPTIONS[i],model:DEFAULT_MODELS[i],rulesFile:RULES[i],artifactDir:DEFAULT_ARTIFACT_DIR}])),rules:[...DEFAULT_RULES]}}
+const lockPath=meta=>path.join(meta,'.workbench-lock');
+const locked=()=>fail('项目配置被锁定。若没有其他操作，确认进程已退出后可移除 .workbench-lock 空目录。');
+async function readExisting(root,meta){
+ if(await stat(lockPath(meta)))locked();
+ const {snapshot}=await readAll(root,meta);
+ if(await stat(lockPath(meta)))locked();
+ return {...snapshot,initialized:true};
+}
+async function initialize(root,input){
+ const meta=path.join(root,META);
+ const exists=()=>fail('工作流配置路径已存在，未覆盖。请重新选择项目以加载已有配置。');
+ if(await stat(meta))exists();
+ if(input.dir!==undefined&&(typeof input.dir!=='string'||!same(root,input.dir)))fail('配置草稿不属于当前项目。');
+ const v=values(input);
+ await validateDirs(root,v);
+ const raw=records(v);
+ await dirOK(root);
+ try{await fs.mkdir(meta,{mode:0o700})}catch(e){if(e.code==='EEXIST')exists();throw e}
+ const created=[];
+ try{
+  await fs.mkdir(lockPath(meta),{mode:0o700});created.push(lockPath(meta));
+  for(const i of [1,2,3,4,0]){const file=path.join(meta,FILES[i]);await exclusive(file,raw[i]);created.push(file)}
+  const {snapshot}=await readAll(root,meta);
+  await fs.rmdir(lockPath(meta));
+  return {...snapshot,initialized:true};
+ }catch(e){
+  await dirOK(meta);
+  for(const file of created.reverse())if(path.dirname(file)===meta){if(file===lockPath(meta))await fs.rmdir(file);else await fs.unlink(file)}
+  await fs.rmdir(meta);
+  throw e;
+ }
+}
+// Stage replacements before publishing them. Reject stale snapshots and recheck each target;
+// an ordinary write failure restores published values without overwriting later external edits.
+async function save(root,meta,input,old){if(input.revision!==old.snapshot.revision)fail('项目配置已更改，请重新加载后再保存。');if(input.dir!==undefined&&!same(root,input.dir))fail('快照不属于当前项目。');const v=values(input);await validateDirs(root,v);const next=records(v),changes=[],published=[];try{for(const i of [1,2,3,4,0]){if(old.raw[i]===next[i])continue;const tmp=path.join(meta,'.new-'+randomUUID());await exclusive(tmp,next[i]);changes.push({i,tmp,p:path.join(meta,FILES[i])})}if((await readAll(root,meta)).snapshot.revision!==old.snapshot.revision)fail('保存时检测到外部修改，请重新加载。');for(const c of changes){if(await readOne(c.p,c.i?MAX_RULE+3:8192)!==old.raw[c.i])fail('目标文件已变动，请重新加载。');await fs.rename(c.tmp,c.p);published.push(c)}return (await readAll(root,meta)).snapshot}catch(e){for(const c of published.reverse()){if(await readOne(c.p,c.i?MAX_RULE+3:8192)===next[c.i]){await exclusive(c.tmp,old.raw[c.i]);await fs.rename(c.tmp,c.p)}}throw e}finally{for(const c of changes)await fs.unlink(c.tmp).catch(e=>{if(e.code!=='ENOENT')throw e})}}
+async function perform(root,op,input,control={}){if(op==='initialize')return initialize(root,input);const meta=await tree(root,[META],false);if(!meta){if(op==='inspect')return {dir:root,initialized:false,...defaults(),revision:null};fail('项目尚未初始化，请先保存工作流配置。')}if(op==='inspect'||op==='open')return readExisting(root,meta);let committedResult;const lock=lockPath(meta);try{await fs.mkdir(lock,{mode:0o700})}catch(e){if(e.code==='EEXIST')locked();throw e}try{const old=await readAll(root,meta),snap=old.snapshot;control.signal?.throwIfAborted();if(op==='save')return await save(root,meta,input,old);if(input.revision!==undefined&&input.revision!==snap.revision)fail('生成期间项目配置已更改，请重新加载后再运行。');const i=input.stage;if(!Number.isInteger(i)||i<0||i>3)fail('阶段必须为 0 到 3。');text(input.title,512,'标题',false);const rendered=text(input.content,MAX_BODY,'正文',false),date=new Date().toISOString(),stageRules=snap.rules[i],model=snap.stages[STAGE_KEYS[i]].model;const artifactDir=snap.stages[STAGE_KEYS[i]].artifactDir;if(artifactDir===null){control.signal?.throwIfAborted();control.beginCommit?.();return committedResult={...snap,path:null,rendered,stageRules,model,draft:input.draft===true}}const out=await tree(root,segments(i===2&&input.draft===true?DEFAULT_ARTIFACT_DIR:artifactDir),true),file=path.join(out,`stage-${i+1}-${date.slice(0,10)}-${randomUUID()}.md`);control.signal?.throwIfAborted();control.beginCommit?.();await exclusive(file,rendered);return committedResult={...snap,path:file,rendered,stageRules,model,draft:input.draft===true}}finally{try{await dirOK(meta);await fs.rmdir(lock)}catch(e){if(committedResult)committedResult.cleanupWarning='任务结果已生成，但配置锁清理失败：'+(e.message||'未知错误')+'；请检查锁目录。';else throw e}}}
+export async function projectOp(dir,op,input={},control={}){if(!['inspect','initialize','open','save','run'].includes(op)||!plain(input))fail('无效的工作台操作或参数。');const root=await rootOf(dir),key=process.platform==='win32'?root.toLowerCase():root;const task=(pending.get(key)||Promise.resolve()).catch(()=>{}).then(()=>perform(root,op,input,control));pending.set(key,task);try{return await task}finally{if(pending.get(key)===task)pending.delete(key)}}
