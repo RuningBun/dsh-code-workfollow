@@ -7,7 +7,7 @@ test('shared-carrier exact POST inspects without writing and initializes only wh
  const fresh=await invoke('inspect',p);assert(fresh.ok);assert.equal(fresh.value.dir,p);assert.equal(fresh.value.initialized,false);assert.deepEqual(await fs.readdir(p),[]);
  assert.equal((await invoke('open',p)).ok,false);
  const initialized=await invoke('initialize',p,fresh.value);assert(initialized.ok);assert.equal(initialized.value.initialized,true);
- await fs.access(path.join(p,'DSH_WORK_FOLLOW','workfollow.json'));
+ await fs.access(path.join(p,'.dsh','work-follow','workfollow.json'));
  assert.deepEqual((await invoke('inspect',p)).value,initialized.value);
  assert.equal((await invoke('initialize',p,fresh.value)).ok,false);
  assert.equal((await invoke('inspect',path.join(p,'missing'))).ok,false);

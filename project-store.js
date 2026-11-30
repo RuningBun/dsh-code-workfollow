@@ -4,7 +4,9 @@ import { constants } from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 
-const META = 'DSH_WORK_FOLLOW', CONFIG = 'workfollow.json', DOC = 'document-rules.md';
+const DSH_DIR = '.dsh', META_NAME = 'work-follow';
+const META = DSH_DIR + '/' + META_NAME, META_PARTS = [DSH_DIR, META_NAME];
+const CONFIG = 'workfollow.json', DOC = 'document-rules.md';
 const NAMES = ['方案分析','代码实现','代码验收','代码提交'];
 const RULES = NAMES.map((_,i) => `stage-${i+1}.md`);
 const FILES = [CONFIG,...RULES];
@@ -15,7 +17,7 @@ const pending = new Map();
 function fail(msg){throw new Error(msg)}
 function text(v,max,tag,empty=true){if(typeof v!=='string'||Buffer.byteLength(v)>max||v.includes('\0')||(!empty&&!v.trim()))fail(`${tag}为空、包含空字符或超过大小限制。`);return v}
 function plain(v){return v!==null&&typeof v==='object'&&!Array.isArray(v)}
-function segments(v){text(v,420,'输出目录',false);if(/^[\\/]|[:\x00-\x1f<>"|?*]/.test(v))fail('输出目录必须是项目内的相对路径。');const s=v.split(/[\\/]/);if(s.length>16||s.some(x=>!x||x.startsWith('.')||/[. ]$/.test(x)||x.length>100||/^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(x)))fail('输出目录包含不安全的路径片段。');if(s[0].toLowerCase()===META.toLowerCase()&&(s.length===1||FILES.some(f=>f.toLowerCase()===s[1].toLowerCase())))fail('输出目录不能占用工作流配置路径。');return s}
+function segments(v){text(v,420,'输出目录',false);if(/^[\\/]|[:\x00-\x1f<>"|?*]/.test(v))fail('输出目录必须是项目内的相对路径。');const s=v.split(/[\\/]/);if(s.length>16||s.some((x,n)=>!x||x.startsWith('.')&&!(n===0&&s[0].toLowerCase()===DSH_DIR)||/[. ]$/.test(x)||x.length>100||/^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(x)))fail('输出目录包含不安全的路径片段。');const head=s[0].toLowerCase()===DSH_DIR;if(head&&(s.length===1||s[1].toLowerCase()!==META_NAME.toLowerCase()))fail('输出目录包含不安全的路径片段。');if(head&&(s.length===2||FILES.some(f=>f.toLowerCase()===s[2].toLowerCase())))fail('输出目录不能占用工作流配置路径。');return s}
 const same=(a,b)=>path.relative(a,b)==='';
 async function stat(p){try{return await fs.lstat(p)}catch(e){if(e.code==='ENOENT')return null;throw e}}
 async function dirOK(p){const st=await stat(p);if(!st||!st.isDirectory()||st.isSymbolicLink()||!same(await fs.realpath(p),p))fail('项目或子目录不存在、不是普通目录，或经过了链接：'+p);return p}
@@ -58,7 +60,10 @@ async function initialize(root,input){
  await validateDirs(root,v);
  const raw=records(v);
  await dirOK(root);
- try{await fs.mkdir(meta,{mode:0o700})}catch(e){if(e.code==='EEXIST')exists();throw e}
+ let madeDsh=false;
+ try{await fs.mkdir(path.join(root,DSH_DIR),{mode:0o700});madeDsh=true}catch(e){if(e.code!=='EEXIST')throw e}
+ await dirOK(path.join(root,DSH_DIR));
+ try{await fs.mkdir(meta,{mode:0o700})}catch(e){if(madeDsh)await fs.rmdir(path.join(root,DSH_DIR)).catch(()=>{});if(e.code==='EEXIST')exists();throw e}
  const created=[];
  try{
   await fs.mkdir(lockPath(meta),{mode:0o700});created.push(lockPath(meta));
@@ -70,11 +75,12 @@ async function initialize(root,input){
   await dirOK(meta);
   for(const file of created.reverse())if(path.dirname(file)===meta){if(file===lockPath(meta))await fs.rmdir(file);else await fs.unlink(file)}
   await fs.rmdir(meta);
+  if(madeDsh)await fs.rmdir(path.join(root,DSH_DIR)).catch(()=>{});
   throw e;
  }
 }
 // Stage replacements before publishing them. Reject stale snapshots and recheck each target;
 // an ordinary write failure restores published values without overwriting later external edits.
 async function save(root,meta,input,old){if(input.revision!==old.snapshot.revision)fail('项目配置已更改，请重新加载后再保存。');if(input.dir!==undefined&&!same(root,input.dir))fail('快照不属于当前项目。');const v=values(input);await validateDirs(root,v);const next=records(v),changes=[],published=[];try{for(const i of [1,2,3,4,0]){if(old.raw[i]===next[i])continue;const tmp=path.join(meta,'.new-'+randomUUID());await exclusive(tmp,next[i]);changes.push({i,tmp,p:path.join(meta,FILES[i])})}if((await readAll(root,meta)).snapshot.revision!==old.snapshot.revision)fail('保存时检测到外部修改，请重新加载。');for(const c of changes){if(await readOne(c.p,c.i?MAX_RULE+3:8192)!==old.raw[c.i])fail('目标文件已变动，请重新加载。');await fs.rename(c.tmp,c.p);published.push(c)}return (await readAll(root,meta)).snapshot}catch(e){for(const c of published.reverse()){if(await readOne(c.p,c.i?MAX_RULE+3:8192)===next[c.i]){await exclusive(c.tmp,old.raw[c.i]);await fs.rename(c.tmp,c.p)}}throw e}finally{for(const c of changes)await fs.unlink(c.tmp).catch(e=>{if(e.code!=='ENOENT')throw e})}}
-async function perform(root,op,input,control={}){if(op==='initialize')return initialize(root,input);const meta=await tree(root,[META],false);if(!meta){if(op==='inspect')return {dir:root,initialized:false,...defaults(),revision:null};fail('项目尚未初始化，请先保存工作流配置。')}if(op==='inspect'||op==='open')return readExisting(root,meta);let committedResult;const lock=lockPath(meta);try{await fs.mkdir(lock,{mode:0o700})}catch(e){if(e.code==='EEXIST')locked();throw e}try{const old=await readAll(root,meta),snap=old.snapshot;control.signal?.throwIfAborted();if(op==='save')return await save(root,meta,input,old);if(input.revision!==undefined&&input.revision!==snap.revision)fail('生成期间项目配置已更改，请重新加载后再运行。');const i=input.stage;if(!Number.isInteger(i)||i<0||i>3)fail('阶段必须为 0 到 3。');text(input.title,512,'标题',false);const rendered=text(input.content,MAX_BODY,'正文',false),date=new Date().toISOString(),stageRules=snap.rules[i],model=snap.stages[STAGE_KEYS[i]].model;const artifactDir=snap.stages[STAGE_KEYS[i]].artifactDir;if(artifactDir===null){control.signal?.throwIfAborted();control.beginCommit?.();return committedResult={...snap,path:null,rendered,stageRules,model,draft:input.draft===true}}const out=await tree(root,segments(i===2&&input.draft===true?DEFAULT_ARTIFACT_DIR:artifactDir),true),file=path.join(out,`stage-${i+1}-${date.slice(0,10)}-${randomUUID()}.md`);control.signal?.throwIfAborted();control.beginCommit?.();await exclusive(file,rendered);return committedResult={...snap,path:file,rendered,stageRules,model,draft:input.draft===true}}finally{try{await dirOK(meta);await fs.rmdir(lock)}catch(e){if(committedResult)committedResult.cleanupWarning='任务结果已生成，但配置锁清理失败：'+(e.message||'未知错误')+'；请检查锁目录。';else throw e}}}
+async function perform(root,op,input,control={}){if(op==='initialize')return initialize(root,input);const meta=await tree(root,META_PARTS,false);if(!meta){if(op==='inspect')return {dir:root,initialized:false,...defaults(),revision:null};fail('项目尚未初始化，请先保存工作流配置。')}if(op==='inspect'||op==='open')return readExisting(root,meta);let committedResult;const lock=lockPath(meta);try{await fs.mkdir(lock,{mode:0o700})}catch(e){if(e.code==='EEXIST')locked();throw e}try{const old=await readAll(root,meta),snap=old.snapshot;control.signal?.throwIfAborted();if(op==='save')return await save(root,meta,input,old);if(input.revision!==undefined&&input.revision!==snap.revision)fail('生成期间项目配置已更改，请重新加载后再运行。');const i=input.stage;if(!Number.isInteger(i)||i<0||i>3)fail('阶段必须为 0 到 3。');text(input.title,512,'标题',false);const rendered=text(input.content,MAX_BODY,'正文',false),date=new Date().toISOString(),stageRules=snap.rules[i],model=snap.stages[STAGE_KEYS[i]].model;const artifactDir=snap.stages[STAGE_KEYS[i]].artifactDir;if(artifactDir===null){control.signal?.throwIfAborted();control.beginCommit?.();return committedResult={...snap,path:null,rendered,stageRules,model,draft:input.draft===true}}const out=await tree(root,segments(i===2&&input.draft===true?DEFAULT_ARTIFACT_DIR:artifactDir),true),file=path.join(out,`stage-${i+1}-${date.slice(0,10)}-${randomUUID()}.md`);control.signal?.throwIfAborted();control.beginCommit?.();await exclusive(file,rendered);return committedResult={...snap,path:file,rendered,stageRules,model,draft:input.draft===true}}finally{try{await dirOK(meta);await fs.rmdir(lock)}catch(e){if(committedResult)committedResult.cleanupWarning='任务结果已生成，但配置锁清理失败：'+(e.message||'未知错误')+'；请检查锁目录。';else throw e}}}
 export async function projectOp(dir,op,input={},control={}){if(!['inspect','initialize','open','save','run'].includes(op)||!plain(input))fail('无效的工作台操作或参数。');const root=await rootOf(dir),key=process.platform==='win32'?root.toLowerCase():root;const task=(pending.get(key)||Promise.resolve()).catch(()=>{}).then(()=>perform(root,op,input,control));pending.set(key,task);try{return await task}finally{if(pending.get(key)===task)pending.delete(key)}}

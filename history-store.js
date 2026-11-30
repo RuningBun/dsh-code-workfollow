@@ -5,7 +5,7 @@ import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {validateWorkflowState} from './history-policy.js';
 
-const META='DSH_WORK_FOLLOW',DIR='workflows',LOCK='.workflows.lock',MAX=1024*1024;
+const META='.dsh/work-follow',DIR='workflows',LOCK='.workflows.lock',MAX=1024*1024;
 const ID=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const chains=new Map();
 const fail=m=>{throw Error(m)};
