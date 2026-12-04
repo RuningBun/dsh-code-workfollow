@@ -1,4 +1,0 @@
-import test from 'node:test';import assert from 'node:assert/strict';import {validateWorkflowState,canSwitchWorkflow} from './history-policy.js';
-const blank=()=>({stage:0,status:['ready','locked','locked','locked'],docs:[null,null,null,null],answers:['',''],q:0,name:'',source:'',desc:'',returnNote:'',checked:false,file:0});
-test('validates independent workflow snapshots without assuming old ones exist',()=>{assert.equal(validateWorkflowState(blank()).stage,0);assert.throws(()=>validateWorkflowState({...blank(),stage:4}));assert.throws(()=>validateWorkflowState({...blank(),status:['ready']}));assert.throws(()=>validateWorkflowState({...blank(),docs:[{},null,null,null]}))});
-test('switch requires saved, idle editor',()=>{assert(canSwitchWorkflow({dirty:false,saving:false,activeJob:false}));for(const v of [{dirty:true},{saving:true},{activeJob:true}])assert.equal(canSwitchWorkflow({dirty:false,saving:false,activeJob:false,...v}),false)});

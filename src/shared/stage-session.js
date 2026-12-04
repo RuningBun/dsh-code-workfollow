@@ -1,0 +1,18 @@
+// Pure stage/session mapping and handoff construction; does not start an Agent.
+const STAGES = ['方案分析','代码实现','代码验收','代码提交'];
+
+export function stageSessionKey(workflowId, stage) {
+  if (typeof workflowId !== 'string' || !workflowId.trim() || !Number.isInteger(stage) || stage < 0 || stage >= STAGES.length) throw Error('工作流或阶段无效。');
+  return `${workflowId}:${stage}`;
+}
+
+export function buildStageSessionPrompt({stage, requirement, rules, documents, feedback = '', currentDocument = ''}) {
+  if (!Number.isInteger(stage) || stage < 0 || stage >= STAGES.length || typeof requirement !== 'string' || !requirement.trim() || typeof rules !== 'string' || !rules.trim() || !Array.isArray(documents)) throw Error('阶段会话素材无效。');
+  const previous = [];
+  for (let i = 0; i < stage; i++) {
+    const doc = documents[i];
+    if (!doc || doc.approved !== true || typeof doc.content !== 'string' || !doc.content.trim()) throw Error(`第 ${i + 1} 阶段尚无已批准产物。`);
+    previous.push(`【第 ${i + 1} 阶段已批准产物：${STAGES[i]}】\n${doc.content}`);
+  }
+  return [`【当前阶段】\n${STAGES[stage]}`, `【阶段约束】\n${rules}`, `【原始需求】\n${requirement}`, ...previous, ...(typeof currentDocument === 'string' && currentDocument.trim() ? ['【当前待审方案，供修订参考】', currentDocument] : []), ...(feedback.trim() ? [`【修改意见】\n${feedback.trim()}`] : [])].join('\n\n');
+}

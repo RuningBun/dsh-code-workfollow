@@ -1,0 +1,7 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {currentInteraction,questionAnswers} from '../src/shared/interaction-policy.js';
+
+test('only the exact currently published interaction and session can settle',()=>{const a={sessionId:'A',key:'one'},b={sessionId:'B',key:'two'};let map=new Map([['A',{pendingInteraction:a}],['B',{pendingInteraction:b}]]);const store={getSnapshot:()=>map};assert(currentInteraction(store,'A',a));assert(!currentInteraction(store,'A',b));map=new Map([['A',{pendingInteraction:{...a}}]]);assert(!currentInteraction(store,'A',a));map.clear();assert(!currentInteraction(store,'A',a));});
+test('question answers support single, multi and custom text without inventing answers',()=>{const qs=[{id:'a',options:[{label:'one'},{label:'two'}]},{id:'b',multiSelect:true,options:[{label:'x'},{label:'y'}]}];assert.deepEqual(questionAnswers(qs,{a:{selected:['one'],custom:'other'},b:{selected:['x','y'],custom:'extra'}}),{answers:[{id:'a',selected:[],custom:'other'},{id:'b',selected:['x','y'],custom:'extra'}]});assert.throws(()=>questionAnswers(qs,{a:{selected:['one'],custom:''}}),/回答/);assert.throws(()=>questionAnswers(qs,{a:{selected:['bad'],custom:''},b:{selected:['x'],custom:''}}),/选择/);});
+test('rejects malformed batches and duplicate selections',()=>{assert.throws(()=>questionAnswers([],{}),/无效/);assert.throws(()=>questionAnswers([{id:'a'},{id:'a'}],{}),/回答|标识/);assert.throws(()=>questionAnswers([{id:'a',multiSelect:true,options:[{label:'x'}]}],{a:{selected:['x','x'],custom:''}}),/选择/)});

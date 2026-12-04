@@ -1,0 +1,4 @@
+// Pure extraction/accumulation of DSH assistant output for the workbench session view.
+// Records are SessionEventEntry rows newest-first; only visible text blocks are kept.
+export function assistantTextFromRecords(records){let out='';for(const r of records){const ev=r?.event;if(ev?.type!=='assistant/message')continue;const content=ev.data?.message?.content;if(Array.isArray(content))for(const b of content)if(b?.type==='text'&&typeof b.text==='string')out+=b.text;}return out;}
+export function accumulateSessionOutput(prev,records){const list=Array.isArray(records)?records:[];const fresh=list.filter(r=>(r?.event?.seq??-1)>prev.afterSeq);const text=prev.text+assistantTextFromRecords(fresh.slice().reverse());const afterSeq=list.length?Math.max(prev.afterSeq,...list.map(r=>r?.event?.seq??prev.afterSeq)):prev.afterSeq;return {text,afterSeq};}
