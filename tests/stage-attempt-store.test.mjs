@@ -5,7 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import {randomUUID} from 'node:crypto';
 import {spawn} from 'node:child_process';
-import {stageAttemptOp} from '../src/host/stage-attempt-store.js';
+import {stageAttemptOp, findAttemptBySession} from '../src/host/stage-attempt-store.js';
 
 async function project(t){
   const base=await fs.realpath(os.tmpdir()),p=await fs.mkdtemp(path.join(base,'attempt-test-'));
@@ -114,4 +114,29 @@ test('restart reuses the session and allocates a fresh request only after a term
   const r=await stageAttemptOp(p,'restart',{workflowId:w,stage:0,revision:f.revision,requestId:newReq,sessionId:a.sessionId,phase:'方案分析'});
   assert.equal(r.status,'intent');assert.equal(r.sessionId,a.sessionId);assert.equal(r.requestId,newReq);assert.equal(r.revision,f.revision+1);
   await assert.rejects(stageAttemptOp(p,'restart',{workflowId:w,stage:0,revision:f.revision,requestId:randomUUID(),sessionId:randomUUID(),phase:'方案分析'}),/conflict/i);
+});
+
+test('reverse lookup finds the attempt owning a session and ignores others',async t=>{
+  const p=await project(t),w=randomUUID(),v=randomUUID();
+  const a=await stageAttemptOp(p,'create',intent(w,0));
+  await stageAttemptOp(p,'create',intent(v,1));
+  assert.deepEqual(await findAttemptBySession(p,a.sessionId),{workflowId:w,stage:0,status:'intent',phase:'方案分析'});
+  assert.equal(await findAttemptBySession(p,randomUUID()),null);
+});
+
+test('reverse lookup returns null without an attempt folder and rejects a bad id',async t=>{
+  const p=await project(t);
+  assert.equal(await findAttemptBySession(p,randomUUID()),null);
+  await assert.rejects(findAttemptBySession(p,'not-a-uuid'),/session/i);
+});
+
+test('reverse lookup skips corrupt records and fails closed on a held lock',async t=>{
+  const p=await project(t),w=randomUUID();
+  const a=await stageAttemptOp(p,'create',intent(w,0));
+  await fs.writeFile(path.join(p,'.dsh','work-follow','stage-attempts',w+'-1.json'),'{');
+  assert.deepEqual(await findAttemptBySession(p,a.sessionId),{workflowId:w,stage:0,status:'intent',phase:'方案分析'});
+  const lock=path.join(p,'.dsh','work-follow','.workflows.lock');
+  await fs.mkdir(lock);
+  await assert.rejects(findAttemptBySession(p,a.sessionId),/lock/i);
+  await fs.rmdir(lock);
 });

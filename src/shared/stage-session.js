@@ -16,3 +16,17 @@ export function buildStageSessionPrompt({stage, requirement, rules, documents, f
   }
   return [`【当前阶段】\n${STAGES[stage]}`, `【阶段约束】\n${rules}`, `【原始需求】\n${requirement}`, ...previous, ...(typeof currentDocument === 'string' && currentDocument.trim() ? ['【当前待审方案，供修订参考】', currentDocument] : []), ...(feedback.trim() ? [`【修改意见】\n${feedback.trim()}`] : [])].join('\n\n');
 }
+
+// Context injected at session preparation (agent.inject, zero turn). Carries the
+// stage constraints and prior approved artifacts only; the requirement/material
+// arrives later through the user's chat messages, so no requirement is baked in.
+export function buildStageContext({stage, rules, documents}) {
+  if (!Number.isInteger(stage) || stage < 0 || stage >= STAGES.length || typeof rules !== 'string' || !rules.trim() || !Array.isArray(documents)) throw Error('阶段会话上下文无效。');
+  const previous = [];
+  for (let i = 0; i < stage; i++) {
+    const doc = documents[i];
+    if (!doc || doc.approved !== true || typeof doc.content !== 'string' || !doc.content.trim()) throw Error(`第 ${i + 1} 阶段尚无已批准产物。`);
+    previous.push(`【第 ${i + 1} 阶段已批准产物：${STAGES[i]}】\n${doc.content}`);
+  }
+  return [`【当前阶段】\n${STAGES[stage]}`, `【阶段约束】\n${rules}`, ...previous, '【素材提供方式】本阶段的需求与策划素材由用户在对话中直接提供（可拖入文件附件）。请等待用户输入后再开始工作，不要凭空假设需求；本条为预置上下文，无需单独回复。'].join('\n\n');
+}

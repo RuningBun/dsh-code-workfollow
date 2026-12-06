@@ -2,7 +2,7 @@ import { projectOp } from './src/host/project-store.js';
 import { executeProject } from './src/host/bridge.js';
 import { createTaskManager } from './src/host/task-manager.js';
 import { historyOp } from './src/host/history-store.js';
-import { stageAttemptOp } from './src/host/stage-attempt-store.js';
+import { stageAttemptOp, findAttemptBySession } from './src/host/stage-attempt-store.js';
 import { createStageSessionController } from './src/host/stage-session-controller.js';
 import {readFileSync} from 'node:fs';
 const sessionOverlay='\n\n【真实 DSH 会话执行模式】以下会话约束优先于文档模式中“仅生成文档”的限制。\n'+readFileSync(new URL('./docs/stages/session-execution.md',import.meta.url),'utf8');
@@ -37,6 +37,23 @@ export function apply(ctx){
   const currentDocument=stage===0&&typeof feedback==='string'&&feedback.trim()&&state.docs[0]?state.docs[0].rendered:'';
   return sessionController().start({workflowId,stage,cwd:dir,requirement:state.source+(extras?'\n\n'+extras:''),rules:cfg.rules[stage]+sessionOverlay,documents,feedback:typeof feedback==='string'?feedback:'',currentDocument,model:{provider:model.slice(0,split),model:model.slice(split+1)},approved:true});
  }
+ async function sessionPrepare(dir,input){
+  const {workflowId,stage,configRevision}=input;
+  if(!Number.isInteger(stage)||stage<0||stage>3)throw Error('阶段无效。');
+  const cfg=await projectOp(dir,'open');
+  if(configRevision!==undefined&&cfg.revision!==configRevision)throw Error('项目配置已更改，请重新核对。');
+  const record=await historyOp(dir,'load',{id:workflowId});
+  const state=record.state;
+  const model=cfg.stages['stage-'+(stage+1)].model;
+  if(model==='local:template')throw Error('本地模式不创建会话，请选择 DSH 模型。');
+  const split=model.indexOf(':');if(split<=0)throw Error('模型配置无效。');
+  const documents=[];
+  for(let i=0;i<stage;i++){
+   if(state.status[i]!=='approved'||!state.docs[i])throw Error('第 '+(i+1)+' 阶段尚未批准，不能进入后续阶段。');
+   documents.push({approved:true,content:state.docs[i].rendered});
+  }
+  return sessionController().prepare({workflowId,stage,cwd:dir,rules:cfg.rules[stage]+sessionOverlay,documents,model:{provider:model.slice(0,split),model:model.slice(split+1)}});
+ }
  async function sessionOp(op,dir,input){
   const c=sessionController();
   if(op==='session/start')return sessionStart(dir,input);
@@ -44,6 +61,9 @@ export function apply(ctx){
   if(op==='session/wait')return c.wait({workflowId:input.workflowId,stage:input.stage,cwd:dir,afterSeq:input.afterSeq,timeoutMs:input.timeoutMs,maxMessages:input.maxMessages});
   if(op==='session/cancel')return c.cancel({workflowId:input.workflowId,stage:input.stage,cwd:dir});
   if(op==='session/attempt')return c.attempt({workflowId:input.workflowId,stage:input.stage,cwd:dir});
+  if(op==='session/prepare')return sessionPrepare(dir,input);
+  if(op==='session/latest')return c.latest({workflowId:input.workflowId,stage:input.stage,cwd:dir});
+  if(op==='session/locate')return findAttemptBySession(dir,input.sessionId);
   if(op==='session/transcript')return c.transcript({workflowId:input.workflowId,stage:input.stage,cwd:dir});
   throw Error('未知会话操作。');
  }

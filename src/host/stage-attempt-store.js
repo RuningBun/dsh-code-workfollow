@@ -63,3 +63,22 @@ export async function stageAttemptOp(dir,op,input={}){
   await exclusive(tmp,next);if(await readSafe(file)!==raw)fail('Attempt revision conflict');await safeDir(dir);await fs.rename(tmp,file);return next;
  }finally{await safeDir(meta);await fs.rmdir(lock)}
 }
+
+// Read-only reverse lookup: locate the stage attempt that owns a session id.
+// Uses the same project validation, lock and safe reads as the mutating ops;
+// the scan is bounded so a pathological directory stays cheap. Returns null
+// when no attempt folder or no matching record exists.
+export async function findAttemptBySession(dir,sessionId){
+ if(!uuid(sessionId))fail('Invalid session id');
+ const meta=await project(dir),lock=path.join(meta,'.workflows.lock');
+ try{await fs.mkdir(lock,{mode:0o700})}catch(e){if(e.code==='EEXIST')fail('Workflow lock held; inspect it manually');throw e}
+ try{
+  const folderPath=await folder(meta,false);if(!folderPath)return null;
+  const names=(await fs.readdir(folderPath)).filter(n=>/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}-[0-3]\.json$/.test(n)).slice(0,400);
+  for(const name of names){
+   let record;try{record=validRecord(JSON.parse(await readSafe(path.join(folderPath,name))))}catch{continue}
+   if(record.sessionId===sessionId)return {workflowId:record.workflowId,stage:record.stage,status:record.status,phase:record.phase};
+  }
+  return null;
+ }finally{await safeDir(meta);await fs.rmdir(lock)}
+}

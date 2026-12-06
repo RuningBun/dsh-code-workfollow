@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { buildStageSessionPrompt } from '../shared/stage-session.js';
+import { buildStageSessionPrompt, buildStageContext } from '../shared/stage-session.js';
+
+// Terminal turn/end reasons that mean the request produced no stage result.
+const FAILED_TURN_KINDS=new Set(['aborted','error','blocked','interrupted','forked','max-tokens']);
 
 // Durable start intents live in stage-attempt-store; this controller never keeps
 // session/request ids only in memory. An in-flight (intent/started) attempt is
@@ -125,6 +128,13 @@ export function createStageSessionController({ sessionController, agents, attemp
           await attemptOp(cwd,'transition',{workflowId,stage,revision:attempt.revision,status:'finished'});
           return {...result,attemptStatus:'finished',baseline:attempt.baseline};
         }
+        // A turn that ended abnormally produced no stage result; reconcile to
+        // failed (terminal) so the stage can re-run instead of staying
+        // started/uncertain forever. Unknown reasons stay fail-closed.
+        if(request&&end&&FAILED_TURN_KINDS.has(end.data?.reason?.kind)){
+          await attemptOp(cwd,'transition',{workflowId,stage,revision:attempt.revision,status:'failed'});
+          return {...result,attemptStatus:'failed',baseline:attempt.baseline};
+        }
       }
       return {...result,attemptStatus:attempt.status,baseline:attempt.baseline};
     },
@@ -136,15 +146,17 @@ export function createStageSessionController({ sessionController, agents, attemp
     async attempt({ workflowId, stage, cwd }) {
       return loadAttempt(cwd, workflowId, stage);
     },
-    async transcript({ workflowId, stage, cwd }) {
+    async transcript({ workflowId, stage, cwd, signal }) {
       const attempt = await loadAttempt(cwd, workflowId, stage);
       if (!attempt) throw Error('阶段会话不存在。');
       if (typeof sessionController.events !== 'function') throw Error('当前 DSH 不支持读取会话记录。');
+      // sessionController.events requires an AbortSignal; the core calls signal.throwIfAborted().
+      signal ??= new AbortController().signal;
       const sessionId = attempt.sessionId;
       const collected = [];
       let beforeSeq, hasMore = true;
       for (let guard = 0; guard < 20 && hasMore; guard++) {
-        const page = await sessionController.events({ address: { kind: 'session', sessionId }, maxMessages: 200, ...(beforeSeq !== undefined ? { beforeSeq } : {}) });
+        const page = await sessionController.events({ address: { kind: 'session', sessionId }, maxMessages: 200, ...(beforeSeq !== undefined ? { beforeSeq } : {}) }, signal);
         const evs = (page.records ?? []).map(r => r.event).filter(Boolean);
         collected.push(...evs);
         hasMore = page.hasMore === true;
@@ -161,6 +173,68 @@ export function createStageSessionController({ sessionController, agents, attemp
           : { role: 'assistant', text: textOf(e.data?.message?.content) })
         .filter(m => m.text.trim());
       return { sessionId, messages };
+    },
+    // Auto-prepare a stage session with zero model turn: create (idempotent via
+    // the durable attempt), select the model, and agent.inject the stage context
+    // (constraints + prior approved artifacts). inject does not wake the driver,
+    // so the user's first chat message is the first turn. Fail-closed: a failed
+    // prepare marks the attempt failed and never fabricates a result.
+    async prepare({ workflowId, stage, cwd, rules, documents, model, signal }) {
+      if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) throw Error('工作目录必须是绝对路径。');
+      if (!model || typeof model.provider !== 'string' || !model.provider.trim() || typeof model.model !== 'string' || !model.model.trim()) throw Error('必须明确选择模型。');
+      signal ??= new AbortController().signal;
+      const samePath=(a,b)=>process.platform==='win32'?path.resolve(a).toLowerCase()===path.resolve(b).toLowerCase():path.resolve(a)===path.resolve(b);
+      const workspace=(workspaceRegistry?.list?.()??[]).find(w=>typeof w.path==='string'&&samePath(w.path,cwd));
+      if(!workspace)throw Error('项目尚未登记为 DSH 工作区，无法创建分组会话。请先在 DSH 中登记并重新打开项目。');
+      const prior = await loadAttempt(cwd, workflowId, stage);
+      if (prior) {
+        try { await workspace.attachSession(prior.sessionId); } catch { /* best-effort grouping */ }
+        return { sessionId: prior.sessionId, reused: true, status: prior.status };
+      }
+      const intent = await attemptOp(cwd, 'create', { workflowId, stage, phase: '阶段' + (stage + 1), sessionId: randomUUID(), requestId: randomUUID() });
+      const sessionId = intent.sessionId;
+      try {
+        const created = await sessionController.create({ workspaceId: workspace.id, sessionId });
+        if (created?.sessionId !== sessionId) throw Error('会话创建返回的 ID 与预分配不一致，请核对后恢复。');
+        let agent = agents.get(sessionId);
+        if (agent?.model && typeof agent.model.select === 'function') {
+          await agent.model.select({ provider: model.provider, model: model.model });
+        } else if (typeof sessionController.selectModel === 'function') {
+          const priorDefault = defaultModel?.currentSelection?.();
+          await sessionController.selectModel({ sessionId, provider: model.provider, model: model.model });
+          if (priorDefault && typeof defaultModel?.saveSelection === 'function') { try { await defaultModel.saveSelection({ ...priorDefault }); } catch { /* best-effort */ } }
+          agent = agents.get(sessionId);
+        }
+        if (!agent || typeof agent.inject !== 'function') throw Error('会话 Agent 不可用，无法注入阶段约束。');
+        const text = buildStageContext({ stage, rules, documents }) + '\n\n【安全约束】未经用户明确授权，不得执行 Git 提交或推送；遵守宿主权限和审批，不得绕过。';
+        await agent.inject({ content: [{ type: 'text', text }], source: { kind: 'workbench-stage' } });
+        const st = await sessionController.state({ sessionId }, signal);
+        await attemptOp(cwd, 'transition', { workflowId, stage, revision: intent.revision, status: 'started', baseline: Number.isSafeInteger(st?.cursor) && st.cursor >= 0 ? st.cursor : 0 });
+        return { sessionId, reused: false, status: 'started' };
+      } catch (error) {
+        try { await attemptOp(cwd, 'transition', { workflowId, stage, revision: intent.revision, status: 'failed' }); } catch { /* preserve uncertainty */ }
+        const e = new Error('会话准备失败：' + (error.message || '未知错误') + '。未伪造结果，可核对后重试。', { cause: error });
+        e.sessionId = sessionId; throw e;
+      }
+    },
+    // Latest assistant reply text for manual result capture (no auto polling).
+    async latest({ workflowId, stage, cwd, signal }) {
+      const attempt = await loadAttempt(cwd, workflowId, stage);
+      if (!attempt) throw Error('阶段会话不存在。');
+      if (typeof sessionController.events !== 'function') throw Error('当前 DSH 不支持读取会话记录。');
+      signal ??= new AbortController().signal;
+      const sessionId = attempt.sessionId;
+      const textOf = content => Array.isArray(content) ? content.filter(b => b && b.type === 'text' && typeof b.text === 'string').map(b => b.text).join('\n') : '';
+      let beforeSeq;
+      for (let guard = 0; guard < 20; guard++) {
+        const page = await sessionController.events({ address: { kind: 'session', sessionId }, maxMessages: 200, ...(beforeSeq !== undefined ? { beforeSeq } : {}) }, signal);
+        const evs = (page.records ?? []).map(r => r.event).filter(Boolean);
+        const assistants = evs.filter(e => e.type === 'assistant/message').sort((a, b) => b.seq - a.seq);
+        for (const e of assistants) { const text = textOf(e.data?.message?.content); if (text.trim()) return { sessionId, text, seq: e.seq }; }
+        if (page.hasMore !== true || !evs.length) break;
+        beforeSeq = Math.min(...evs.map(e => e.seq));
+      }
+      return { sessionId, text: '', seq: null };
     },
   };
 }

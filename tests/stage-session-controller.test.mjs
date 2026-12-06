@@ -125,33 +125,65 @@ test('wait marks finished only when this request turn completed in durable event
   const p=await project(t),calls=[],{sessionController,agents}=fakeHost(calls);
   const c=createStageSessionController({sessionController,agents,attemptOp:stageAttemptOp,workspaceRegistry:{list:()=>[{id:'workspace-1',path:p,attachSession:async()=>{}}]}});
   const w=randomUUID(),r=await c.start(args(p,w));
-  sessionController.events=async()=>({cursor:2,hasMore:false,records:[
+  sessionController.events=async(req,signal)=>{signal.throwIfAborted();return {cursor:2,hasMore:false,records:[
     {type:'event',event:{type:'user/message',seq:1,data:{source:{rpcId:r.requestId}}}},
     {type:'event',event:{type:'turn/end',seq:2,data:{reason:{kind:'completed'}}}},
-  ]});
+  ]}};
   const res=await c.wait({workflowId:w,stage:0,cwd:p,afterSeq:0});
   assert.equal(res.attemptStatus,'finished');
   assert.equal((await c.attempt({workflowId:w,stage:0,cwd:p})).status,'finished');
 });
 
-test('an aborted or unrelated turn does not mark the request finished',async t=>{
+test('an aborted turn reconciles to failed so the stage can re-run',async t=>{
   const p=await project(t),calls=[],{sessionController,agents}=fakeHost(calls);
   const c=createStageSessionController({sessionController,agents,attemptOp:stageAttemptOp,workspaceRegistry:{list:()=>[{id:'workspace-1',path:p,attachSession:async()=>{}}]}});
   const w=randomUUID(),r=await c.start(args(p,w));
-  sessionController.events=async()=>({cursor:2,hasMore:false,records:[
+  sessionController.events=async(req,signal)=>{signal.throwIfAborted();return {cursor:2,hasMore:false,records:[
     {type:'event',event:{type:'user/message',seq:1,data:{source:{rpcId:r.requestId}}}},
     {type:'event',event:{type:'turn/end',seq:2,data:{reason:{kind:'aborted',reason:{kind:'user'}}}}},
-  ]});
+  ]}};
   const res=await c.wait({workflowId:w,stage:0,cwd:p,afterSeq:0});
-  assert.equal(res.attemptStatus,'started');
-  assert.equal((await c.attempt({workflowId:w,stage:0,cwd:p})).status,'started');
+  assert.equal(res.attemptStatus,'failed');
+  assert.equal((await c.attempt({workflowId:w,stage:0,cwd:p})).status,'failed');
+});
+
+test('an error turn also reconciles to failed',async t=>{
+  const p=await project(t),calls=[],{sessionController,agents}=fakeHost(calls);
+  const c=createStageSessionController({sessionController,agents,attemptOp:stageAttemptOp,workspaceRegistry:{list:()=>[{id:'workspace-1',path:p,attachSession:async()=>{}}]}});
+  const w=randomUUID(),r=await c.start(args(p,w));
+  sessionController.events=async(req,signal)=>{signal.throwIfAborted();return {cursor:2,hasMore:false,records:[
+    {type:'event',event:{type:'user/message',seq:1,data:{source:{rpcId:r.requestId}}}},
+    {type:'event',event:{type:'turn/end',seq:2,data:{reason:{kind:'error'}}}},
+  ]}};
+  assert.equal((await c.wait({workflowId:w,stage:0,cwd:p,afterSeq:0})).attemptStatus,'failed');
+});
+
+test('a turn ending for an unrelated request does not reconcile this attempt',async t=>{
+  const p=await project(t),calls=[],{sessionController,agents}=fakeHost(calls);
+  const c=createStageSessionController({sessionController,agents,attemptOp:stageAttemptOp,workspaceRegistry:{list:()=>[{id:'workspace-1',path:p,attachSession:async()=>{}}]}});
+  const w=randomUUID();await c.start(args(p,w));
+  sessionController.events=async(req,signal)=>{signal.throwIfAborted();return {cursor:2,hasMore:false,records:[
+    {type:'event',event:{type:'user/message',seq:1,data:{source:{rpcId:randomUUID()}}}},
+    {type:'event',event:{type:'turn/end',seq:2,data:{reason:{kind:'aborted'}}}},
+  ]}};
+  assert.equal((await c.wait({workflowId:w,stage:0,cwd:p,afterSeq:0})).attemptStatus,'started');
+});
+
+test('a failed attempt can restart reusing the session with a fresh request',async t=>{
+  const p=await project(t),calls=[],{sessionController,agents}=fakeHost(calls);
+  const c=createStageSessionController({sessionController,agents,attemptOp:stageAttemptOp,workspaceRegistry:{list:()=>[{id:'workspace-1',path:p,attachSession:async()=>{}}]}});
+  const w=randomUUID(),first=await c.start(args(p,w));
+  await stageAttemptOp(p,'transition',{workflowId:w,stage:0,revision:first.revision,status:'failed'});
+  const second=await c.start(args(p,w));
+  assert.equal(second.sessionId,first.sessionId);assert.notEqual(second.requestId,first.requestId);
 });
 
 test('completion detection pages backward to find the request turn',async t=>{
   const p=await project(t),calls=[],{sessionController,agents}=fakeHost(calls);
   const c=createStageSessionController({sessionController,agents,attemptOp:stageAttemptOp,workspaceRegistry:{list:()=>[{id:'workspace-1',path:p,attachSession:async()=>{}}]}});
   const w=randomUUID(),r=await c.start(args(p,w));
-  sessionController.events=async req=>{
+  sessionController.events=async (req,signal)=>{
+    signal.throwIfAborted();
     if(req.beforeSeq===undefined)return{cursor:50,hasMore:true,records:[{type:'event',event:{type:'assistant/message',seq:50,data:{message:{content:[{type:'text',text:'x'}]}}}}]};
     return{cursor:2,hasMore:false,records:[
       {type:'event',event:{type:'user/message',seq:1,data:{source:{rpcId:r.requestId}}}},
@@ -167,14 +199,59 @@ test('transcript extracts ordered user/assistant text and clips long input',asyn
   const p=await project(t),calls=[],{sessionController,agents}=fakeHost(calls);
   const c=createStageSessionController({sessionController,agents,attemptOp:stageAttemptOp,workspaceRegistry:{list:()=>[{id:'workspace-1',path:p,attachSession:async()=>{}}]}});
   const w=randomUUID();await c.start(args(p,w));
-  sessionController.events=async()=>({cursor:3,hasMore:false,records:[
+  sessionController.events=async(req,signal)=>{signal.throwIfAborted();return {cursor:3,hasMore:false,records:[
     {type:'event',event:{type:'assistant/message',seq:3,data:{message:{content:[{type:'reasoning',text:'隐藏推理'},{type:'text',text:'助手回答'}]}}}},
     {type:'event',event:{type:'user/message',seq:1,data:{content:[{type:'text',text:'x'.repeat(900)}]}}},
     {type:'event',event:{type:'tool/result',seq:2,data:{}}},
-  ]});
+  ]}};
   const r=await c.transcript({workflowId:w,stage:0,cwd:p});
   assert.equal(r.messages.length,2);
   assert.equal(r.messages[0].role,'user');assert.ok(r.messages[0].text.includes('已截断'));
   assert.equal(r.messages[1].role,'assistant');assert.equal(r.messages[1].text,'助手回答');
   assert.ok(!JSON.stringify(r.messages).includes('隐藏推理'));
+});
+
+test('prepare creates a session and injects context with zero prompt; idempotent reuse',async t=>{
+  const p=await project(t),calls=[],{sessionController,agents,sessions}=fakeHost(calls);
+  const create=sessionController.create;
+  sessionController.create=async x=>{const r=await create(x);const a=sessions.get(x.sessionId);a.inject=async msg=>{calls.push(['inject',x.sessionId,msg]);};return r;};
+  const c=createStageSessionController({sessionController,agents,attemptOp:stageAttemptOp,workspaceRegistry:{list:()=>[{id:'workspace-1',path:p,attachSession:async()=>{}}]}});
+  const w=randomUUID();
+  const r=await c.prepare({workflowId:w,stage:0,cwd:p,rules:'规则',documents:[],model:{provider:'p',model:'m'}});
+  assert.ok(r.sessionId);assert.equal(r.reused,false);
+  assert.equal(calls.filter(x=>x[0]==='inject').length,1);
+  assert.equal(calls.filter(x=>x[0]==='prompt').length,0);
+  const r2=await c.prepare({workflowId:w,stage:0,cwd:p,rules:'规则',documents:[],model:{provider:'p',model:'m'}});
+  assert.equal(r2.sessionId,r.sessionId);assert.equal(r2.reused,true);
+  assert.equal(calls.filter(x=>x[0]==='create').length,1);
+});
+
+test('prepare failure marks the attempt failed and fabricates nothing',async t=>{
+  const p=await project(t),calls=[],{sessionController,agents}=fakeHost(calls);
+  sessionController.create=async()=>{throw new Error('create failed');};
+  const c=createStageSessionController({sessionController,agents,attemptOp:stageAttemptOp,workspaceRegistry:{list:()=>[{id:'workspace-1',path:p}]}});
+  const w=randomUUID();
+  await assert.rejects(c.prepare({workflowId:w,stage:0,cwd:p,rules:'规则',documents:[],model:{provider:'p',model:'m'}}),/准备失败/);
+  assert.equal((await c.attempt({workflowId:w,stage:0,cwd:p})).status,'failed');
+});
+
+test('latest returns the newest non-empty assistant text',async t=>{
+  const p=await project(t),calls=[],{sessionController,agents}=fakeHost(calls);
+  const c=createStageSessionController({sessionController,agents,attemptOp:stageAttemptOp,workspaceRegistry:{list:()=>[{id:'workspace-1',path:p,attachSession:async()=>{}}]}});
+  const w=randomUUID();await c.start(args(p,w));
+  sessionController.events=async(req,signal)=>{signal.throwIfAborted();return {cursor:3,hasMore:false,records:[
+    {type:'event',event:{type:'assistant/message',seq:1,data:{message:{content:[{type:'text',text:'旧回复'}]}}}},
+    {type:'event',event:{type:'assistant/message',seq:3,data:{message:{content:[{type:'text',text:'最新回复'}]}}}},
+  ]}};
+  const r=await c.latest({workflowId:w,stage:0,cwd:p});
+  assert.equal(r.text,'最新回复');
+});
+
+test('latest returns empty text when the session has no assistant reply',async t=>{
+  const p=await project(t),calls=[],{sessionController,agents}=fakeHost(calls);
+  const c=createStageSessionController({sessionController,agents,attemptOp:stageAttemptOp,workspaceRegistry:{list:()=>[{id:'workspace-1',path:p,attachSession:async()=>{}}]}});
+  const w=randomUUID();await c.start(args(p,w));
+  sessionController.events=async(req,signal)=>{signal.throwIfAborted();return {cursor:0,hasMore:false,records:[]}};
+  const r=await c.latest({workflowId:w,stage:0,cwd:p});
+  assert.equal(r.text,'');
 });
