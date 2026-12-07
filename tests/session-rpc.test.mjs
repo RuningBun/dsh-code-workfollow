@@ -195,3 +195,53 @@ test('session/execute kicks off a prepared stage 2-4 session and guards prerequi
   assert.ok(prompts.length>=1);
   assert.match(prompts.at(-1)[2],/编码实现/);
 });
+
+test('session/send pushes requirement text to a prepared stage session',async t=>{
+  const p=await project(t),{invoke,calls}=harness();
+  const w=await historyOp(p,'create',{name:'流',state:blank()});
+  const empty=await invoke('session/send',p,{workflowId:w.id,stage:0,text:'  '});
+  assert.equal(empty.ok,false);
+  const early=await invoke('session/send',p,{workflowId:w.id,stage:0,text:'需求'});
+  assert.equal(early.ok,false);assert.match(early.error.message,/先进入本阶段/);
+  await invoke('session/prepare',p,{workflowId:w.id,stage:0});
+  const r=await invoke('session/send',p,{workflowId:w.id,stage:0,text:'实现防御塔升级'});
+  assert.equal(r.ok,true,JSON.stringify(r.error));
+  const prompts=calls.filter(x=>x[0]==='prompt');
+  assert.match(prompts.at(-1)[2],/防御塔升级/);
+});
+
+test('session/model re-selects the model of an existing stage session',async t=>{
+  const p=await project(t),{invoke,calls}=harness();
+  const w=await historyOp(p,'create',{name:'流',state:blank()});
+  const none=await invoke('session/model',p,{workflowId:w.id,stage:0,provider:'p',model:'m2'});
+  assert.equal(none.ok,true);assert.equal(none.value.synced,false);
+  await invoke('session/prepare',p,{workflowId:w.id,stage:0});
+  const r=await invoke('session/model',p,{workflowId:w.id,stage:0,provider:'p',model:'m2'});
+  assert.equal(r.ok,true,JSON.stringify(r.error));assert.equal(r.value.synced,true);
+  const selects=calls.filter(x=>x[0]==='select');
+  assert.ok(selects.some(x=>x[1].model==='m2'));
+});
+
+test('stage-2 context prefers the stage-1 on-disk plan over stale state',async t=>{
+  const p=await project(t),{invoke,calls}=harness();
+  const planFile=path.join(p,'plan.md');
+  await fs.writeFile(planFile,'磁盘上的方案正文');
+  const w=await historyOp(p,'create',{name:'流',state:{...blank(),docs:[{path:planFile,rendered:'状态里的旧方案',model:'p:m',stageRules:'r',draft:false},null,null,null]}});
+  await invoke('session/prepare',p,{workflowId:w.id,stage:1});
+  const r=await invoke('session/execute',p,{workflowId:w.id,stage:1});
+  assert.equal(r.ok,true,JSON.stringify(r.error));
+  const injects=calls.filter(x=>x[0]==='inject').map(x=>JSON.stringify(x)).join('\n');
+  assert.match(injects,/磁盘上的方案正文/);
+  assert.doesNotMatch(injects,/状态里的旧方案/);
+});
+
+test('stage-2 context includes the configured artifactDir for unified archiving',async t=>{
+  const p=await project(t),{invoke,calls}=harness();
+  const cfg=await projectOp(p,'open');
+  await projectOp(p,'save',{...cfg,stages:{...cfg.stages,'stage-2':{...cfg.stages['stage-2'],artifactDir:'AIWork'}}});
+  const w=await historyOp(p,'create',{name:'流',state:blank()});
+  await invoke('session/prepare',p,{workflowId:w.id,stage:1});
+  const injects=calls.filter(x=>x[0]==='inject').map(x=>JSON.stringify(x)).join('\n');
+  assert.match(injects,/产物归档根目录/);
+  assert.match(injects,/AIWork/);
+});

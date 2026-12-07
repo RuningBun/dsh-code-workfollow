@@ -4,6 +4,7 @@ import {constants} from 'node:fs';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {validateWorkflowState} from '../shared/history-policy.js';
+import {acquireLock,releaseLock} from './lock.js';
 
 const META='.dsh/work-follow',DIR='workflows',LOCK='.workflows.lock';
 const ID=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -23,7 +24,7 @@ function parse(raw,id){let x;try{x=JSON.parse(raw)}catch{fail('工作流数据�
 function validateId(id){if(typeof id!=='string'||!ID.test(id))fail('工作流标识无效。');return id}
 async function loadRecord(folder,id){const raw=await readSafe(path.join(folder,validateId(id)+'.json'),Infinity);return {raw,value:parse(raw,id)}}
 async function ensureFolder(meta,create){const p=path.join(meta,DIR);if(!await stat(p)){if(!create)return null;try{await fs.mkdir(p,{mode:0o700})}catch(e){if(e.code!=='EEXIST')throw e}}await safeDir(p);return p}
-async function withLock(meta,fn){const lock=path.join(meta,LOCK);try{await fs.mkdir(lock,{mode:0o700})}catch(e){if(e.code==='EEXIST')fail('工作流列表正在使用；若程序已退出，请检查锁目录。');throw e}try{return await fn()}finally{await safeDir(meta);await fs.rmdir(lock)}}
+async function withLock(meta,fn){const lock=path.join(meta,LOCK);await acquireLock(lock);try{return await fn()}finally{await releaseLock(lock)}}
 async function exclusive(file,raw){const h=await fs.open(file,'wx',0o600);try{await h.writeFile(raw,'utf8');await h.sync()}catch(e){await h.close();await fs.unlink(file);throw e}await h.close()}
 function encode(value){return JSON.stringify(value,null,2)+'\n'}
 async function perform(dir,op,input){const {meta}=await location(dir);if(!obj(input))fail('工作流参数无效。');return withLock(meta,async()=>{

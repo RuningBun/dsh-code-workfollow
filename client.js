@@ -247,7 +247,7 @@ function Workbench({ctx,project,onProject,catalog,workflow,renderFactorySlot,Ses
  function updateConfig(next){configRef.current=next;dirtyRef.current=true;editVersion.current++;sc(next);unsaved(true);cacheConfig(next);if(!configFailed.current)setConfigStatus('pending')}
   // Picking a model also applies it to every other stage still on local mode, so
   // all four stages open sessions without repeating the choice per stage.
- function changeStage(k,v){const p=configRef.current;const next={...p,stages:{...p.stages,[stageKey(i)]:{...p.stages[stageKey(i)],[k]:v}}};if(k==='model'&&v!=='local:template'){for(const key of ['stage-1','stage-2','stage-3','stage-4']){if(next.stages[key].model==='local:template')next.stages[key]={...next.stages[key],model:v}}}updateConfig(next)}
+ function changeStage(k,v){const p=configRef.current;const next={...p,stages:{...p.stages,[stageKey(i)]:{...p.stages[stageKey(i)],[k]:v}}};if(k==='model'&&v!=='local:template'){const affected=[i];['stage-1','stage-2','stage-3','stage-4'].forEach((key,idx)=>{if(idx!==i&&next.stages[key].model==='local:template'){next.stages[key]={...next.stages[key],model:v};affected.push(idx)}});const split=v.indexOf(':');if(split>0){const provider=v.slice(0,split),model=v.slice(split+1);for(const idx of affected){projectAPI(ctx,'session/model',project.dir,{workflowId:workflow.id,stage:idx,provider,model}).catch(()=>{})}}}updateConfig(next)}
  React.useEffect(()=>{if(!dirty||configFailed.current||configSaving.current)return;const timer=setTimeout(async()=>{if(configSaving.current||configFailed.current||!dirtyRef.current)return;configSaving.current=true;setConfigStatus('saving');const snapshot=configRef.current,version=editVersion.current;try{const result=await projectAPI(ctx,'save',project.dir,snapshot);const {dir,stages,rules,revision}=result,p={dir,stages,rules,revision};if(!mounted.current)return;onProject(p);if(editVersion.current===version){configRef.current=p;dirtyRef.current=false;sc(p);unsaved(false);setConfigStatus('saved');try{localStorage.removeItem(draftKey)}catch{}}else{const next={...configRef.current,revision};configRef.current=next;sc(next);cacheConfig(next);setConfigStatus('pending')}}catch(e){if(mounted.current){configFailed.current=true;setConfigError(e.message||'保存失败');setConfigStatus('error');cacheConfig(configRef.current)}}finally{configSaving.current=false}},600);return()=>clearTimeout(timer)},[cfg,dirty,retryConfig,ctx,project.dir,draftKey]);
  async function task(label,fn){if(gate.current||jobGate.current||activeJob)return;gate.current=true;working(label);note('');try{await fn()}catch(e){note(e.message||'操作失败，阶段未推进。')}finally{gate.current=false;working('');}}
  const files=['filter.ts','Inventory.tsx','filter.test.ts'],diffs=['− return items;\n+ return query ? items.filter(i => i.name.includes(query)) : items;','− <ItemList items={items} />\n+ <ItemList items={filter(items, query)} />','+ expect(filter(items, "")).toEqual(items);\n+ expect(filter(items, "不存在")).toEqual([]);'];
@@ -287,6 +287,17 @@ function Workbench({ctx,project,onProject,catalog,workflow,renderFactorySlot,Ses
  const stageSessionCache=React.useRef(new Map());
  const [confirm,confirmDialog]=useConfirm();
  const [execBusy,setExecBusy]=React.useState(false);
+ const [pushBusy,setPushBusy]=React.useState(false);
+ const [gitPushBusy,setGitPushBusy]=React.useState(false);
+ const dRef=React.useRef(d);dRef.current=d;
+ const artifactPaths=React.useRef({});
+ // Write a stage artifact to its configured artifactDir (overwrites the same file
+ // on later captures so a stage keeps one up-to-date artifact, not many copies).
+ async function persistArtifact(j,content){
+  const known=artifactPaths.current[j]??dRef.current.docs[j]?.path??null;
+  try{const r=await projectAPI(ctx,'artifact',project.dir,{stage:j,title:workflow.name||('阶段'+(j+1)+'产物'),content,path:known});const p=r?.path||null;if(p)artifactPaths.current[j]=p;return p}
+  catch(e){return known}
+ }
 
  React.useEffect(()=>{let alive=true;if(selected.model==='local:template'){setStageSessionId(null);return;}setStageSessionId(stageSessionCache.current.get(i)??null);(async()=>{try{const a=await projectAPI(ctx,'session/attempt',project.dir,{workflowId:workflow.id,stage:i});if(!alive)return;if(a?.sessionId){stageSessionCache.current.set(i,a.sessionId);setStageSessionId(a.sessionId);return;}let p=prepareInflight.current.get(i);if(!p){p=projectAPI(ctx,'session/prepare',project.dir,{workflowId:workflow.id,stage:i}).finally(()=>{prepareInflight.current.delete(i)});prepareInflight.current.set(i,p)}const r=await p;if(alive){stageSessionCache.current.set(i,r.sessionId);setStageSessionId(r.sessionId)}}catch(e){if(alive)note('自动准备会话失败（阶段'+(i+1)+'）：'+(e?.message||'未知错误')+'。')}})();return()=>{alive=false}},[ctx,project.dir,workflow.id,i,selected.model]);
  // Stage artifacts, captured automatically per stage kind:
@@ -304,7 +315,7 @@ function Workbench({ctx,project,onProject,catalog,workflow,renderFactorySlot,Ses
     if(!text&&!changes)return null;
     return{doc:text?{path:null,rendered:text,model:cfg.stages[stageKey(j)].model,stageRules:cfg.rules[j],draft:false}:null,changes};
    }
-   if(text)return{doc:{path:null,rendered:text,model:cfg.stages[stageKey(j)].model,stageRules:cfg.rules[j],draft:false},changes:undefined};
+   if(text){const p=await persistArtifact(j,text);return{doc:{path:p,rendered:text,model:cfg.stages[stageKey(j)].model,stageRules:cfg.rules[j],draft:false},changes:undefined};}
   }catch{}
   return null;
  }
@@ -329,6 +340,34 @@ function Workbench({ctx,project,onProject,catalog,workflow,renderFactorySlot,Ses
   catch(e){note('快速执行失败：'+(e?.message||'未知错误'))}
   finally{setExecBusy(false)}
  }
+ // Stage-1 requirement input: paste/upload the planning doc, then push it to the
+ // session to generate the plan.
+ async function importRequirement(file){
+  if(!file)return;
+  if(!/\.(md|markdown|txt)$/i.test(file.name))return note('仅支持 .md / .markdown / .txt 需求文档。');
+  if(file.size>524288)return note('需求文档不能超过 512 KiB。');
+  try{const text=await file.text();if(!text.trim())return note('文档内容为空。');patch({source:text,name:file.name});note('已导入需求文档，可推送生成方案。')}catch(e){note('读取文档失败：'+(e?.message||'未知错误'))}
+ }
+ async function pushRequirement(){
+  if(pushBusy||i!==0)return;
+  const text=(d.source||'').trim();
+  if(!text)return note('请先输入或导入需求内容。');
+  if(selected.model==='local:template')return note('本地模式不生成方案，请先选择 DSH 模型。');
+  setPushBusy(true);
+  try{await projectAPI(ctx,'session/send',project.dir,{workflowId:workflow.id,stage:0,text:d.source});note('已推送需求到右侧会话，正在生成方案。')}
+  catch(e){note('推送失败：'+(e?.message||'未知错误'))}
+  finally{setPushBusy(false)}
+ }
+ // Stage-4 git push: explicit authorization, then instruct the session to push.
+ async function pushChanges(){
+  if(gitPushBusy||i!==3||selected.model==='local:template')return;
+  const ok=await confirm({title:'推送到远程',message:'将授权本阶段会话把已提交的改动推送到远程仓库（git push）。请确认改动已提交、分支正确。继续吗？',confirmLabel:'授权推送'});
+  if(!ok)return;
+  setGitPushBusy(true);
+  try{await projectAPI(ctx,'session/send',project.dir,{workflowId:workflow.id,stage:3,text:'我已知晓并授权本次推送。请把已提交的改动推送到远程仓库（git push）：推送前确认当前分支与远程跟踪分支，推送后报告实际结果；不要强制推送，除非我另行明确要求。'});note('已发送推送指令，请在右侧会话查看结果。')}
+  catch(e){note('推送指令发送失败：'+(e?.message||'未知错误'))}
+  finally{setGitPushBusy(false)}
+ }
  // Keep the active stage's artifact in sync with its session.
  React.useEffect(()=>{
   if(!stageSessionId)return;
@@ -347,7 +386,9 @@ function Workbench({ctx,project,onProject,catalog,workflow,renderFactorySlot,Ses
      return;
     }
     if(!text)return;
-    sd(v=>{if((v.docs[i]?.rendered||'')===text)return v;const docs=v.docs.slice();docs[i]={path:null,rendered:text,model:cfg.stages[stageKey(i)].model,stageRules:cfg.rules[i],draft:false};return{...v,docs}});
+    if((dRef.current.docs[i]?.rendered||'')===text)return;
+    const p=await persistArtifact(i,text);if(!alive)return;
+    sd(v=>{const docs=v.docs.slice();docs[i]={path:p,rendered:text,model:cfg.stages[stageKey(i)].model,stageRules:cfg.rules[i],draft:false};return{...v,docs}});
    }catch{}
   };
   tick();const timer=setInterval(tick,3000);
@@ -368,14 +409,13 @@ function Workbench({ctx,project,onProject,catalog,workflow,renderFactorySlot,Ses
  const options=[{id:'local:template',label:'本地模式 · 不调用 AI，仅记录素材'},...catalog];if(!options.some(x=>x.id===selected.model))options.push({id:selected.model,label:selected.model+'（磁盘配置）'});
  const titleRow=el('div',{...flow,gap:12,justifyContent:'space-between'},el('h1',{margin:0,fontSize:18,fontWeight:600,lineHeight:1.3,color:fg},workflow.name));const notices=h(React.Fragment,null,small((workflowDirty?'工作流自动保存中…':'工作流已自动保存。')+' 当前大小约 '+Math.ceil(new TextEncoder().encode(JSON.stringify(d)).length/1024)+' KiB。'),saveError?h('div',{role:'alert',style:{color:color('state-error-primary')}},saveError,' ',h('button',{type:'button',style:{...field,width:'auto',marginLeft:8},onClick:()=>{workflowSaveFailed.current=false;setSaveError('');setRetrySave(v=>v+1)}},'重试保存')):null,staleCache?h('div',{role:'status',style:card},'存在其他版本的浏览器草稿，未自动覆盖。你可以先复制或导出该草稿，再处理冲突。',detail('查看旧草稿',pre(JSON.stringify(staleCache,null,2))),h('button',{type:'button',style:{...field,width:'auto'},onClick:async()=>{const ok=await confirm({title:'清除旧草稿',message:'确认已备份或不再需要旧草稿？此操作会删除浏览器中的旧草稿，不修改已保存的项目文件。',confirmLabel:'清除'});if(!ok)return;try{localStorage.removeItem(key);setStaleCache(null)}catch{note('无法清除旧草稿。')}}},'已备份，清除旧草稿')):null);const stageRail=el('nav',{display:'flex',flexDirection:'column',gap:8,width:148,flex:'none',minHeight:0,overflow:'auto',padding:'0 0 8px'},...names.map((n,j)=>h('button',{key:n,type:'button',className:'wb-rail',onClick:()=>gotoStage(j),style:{display:'grid',gap:2,textAlign:'left',cursor:'pointer',padding:'8px 10px',borderRadius:8,border:'1px solid '+color(j===i?'border-l2':'border-l1'),borderLeft:j===i?'3px solid '+ac:'1px solid '+color('border-l1'),background:color(j===i?'bg-layer-2':'bg-layer-1'),color:j===i?ac:fg}},el('span',{style:{fontSize:11,letterSpacing:0.5,color:j===i?ac:soft}},'0'+(j+1)+' / 04'),el('span',{style:{fontSize:13,fontWeight:600,lineHeight:1.3}},n),el('span',{style:{fontSize:11,color:soft}},(j===1?(d.changes?.files?.length||d.docs[1]?.rendered):d.docs[j]?.rendered)?'已有产物':(j===i?'进行中':'未开始')))));const jobCard=activeJob?h('div',{style:card},h('div',{role:'status'},'阶段任务：'+(names[activeJob.stage]??'检查中')+' · '+({starting:'正在启动',running:'执行中',cancelling:'正在停止',uncertain:'状态待确认','storage-error':'结果待保存',checking:'正在检查',unknown:'状态未知',unreachable:'无法连接',foreign:'其他工作流正在执行'}[activeJob.state]??activeJob.state)),activeJob.state==='running'&&activeJob.phase?small(progressLabels[activeJob.phase]??'正在执行阶段任务'):null,activeJob.state==='running'&&activeJob.outputChars>0?small('已接收模型正文约 '+activeJob.outputChars+' 字符；最终结果以任务完成为准。'):null,activeJob.state==='running'&&activeJob.preview?h('details',null,h('summary',{},'查看模型输出预览（最近内容）'),h('pre',{style:{whiteSpace:'pre-wrap',overflowWrap:'anywhere',maxHeight:240,overflow:'auto'}},activeJob.preview)):null,msg?small(msg):null,activeJob.taskId&&['running','uncertain'].includes(activeJob.state)?h('button',{type:'button',disabled:stopBusy,style:{...field,width:'auto',justifySelf:'start'},onClick:stopJob},stopBusy?'正在请求停止…':'停止当前步骤'):null,activeJob.state==='foreign'?h('button',{type:'button',style:{...field,width:'auto',justifySelf:'start'},onClick:()=>{if(staleCache){note('存在旧草稿，请先处理。');return}(async()=>{try{let n=0;while(saveGate.current&&n++<200)await new Promise(r=>setTimeout(r,25));if(JSON.stringify(d)!==savedStateRef.current)await persistWorkflow();onCloseWorkflow()}catch(e){note('自动保存失败：'+(e.message||'未知错误'))}})()}},'返回工作流列表'):null,activeJob.state==='storage-error'?h('button',{type:'button',style:{...field,width:'auto',justifySelf:'start'},onClick:()=>finishJob({...activeJob,state:'completed'})},'重试保存结果'):null,activeJob.state==='unknown'?h('button',{type:'button',style:{...field,width:'auto',justifySelf:'start'},onClick:async()=>{const ok=await confirm({title:'解除任务阻塞',message:'宿主已无法确认任务结果。请先检查项目中的产物；确认后才解除阻塞。继续吗？',confirmLabel:'解除阻塞'});if(!ok)return;try{localStorage.removeItem(pendingKey)}catch{}jobGate.current=false;setActiveJob(null);note('已解除未知任务阻塞，请核对产物后再决定是否重试。')}},'已检查，解除阻塞'):null,activeJob.state==='unreachable'?h('button',{type:'button',style:{...field,width:'auto',justifySelf:'start'},onClick:()=>{projectAPI(ctx,'active',project.dir,{}).then(job=>{if(job.state==='none'){jobGate.current=false;setActiveJob(null);note('当前没有运行中的任务。')}else {setActiveJob(job);if(Number.isInteger(job.stage))sd(prev=>({...prev,stage:job.stage}))}}).catch(e=>note('仍无法连接：'+(e.message||'未知错误')))}},'重试连接'):null):msg||busy?h('div',{role:'status',style:card},busy?'正在'+busy+'…':msg):null;const stageCols=el('div',{display:'flex',flexWrap:'wrap',gap:14,alignItems:'flex-start'},el('aside',{...card,flex:'2 1 270px'},head('项目配置'+(dirty?' · 未保存':'')),lbl('阶段描述（仅展示）',txt(selected.description??project.stages[stageKey(i)].description??'',v=>changeStage('description',v),'阶段描述',2)),lbl('阶段模型',h('select',{value:selected.model,disabled:!!busy||!!activeJob,onChange:e=>changeStage('model',e.target.value),style:field},...options.map(v=>h('option',{key:v.id,value:v.id},v.label)))),detail('查看工作台内置阶段约束',pre(project.rules[i])), lbl('本阶段产物目录（相对项目根目录）',inp(selected.artifactDir??'',v=>changeStage('artifactDir',v.trim()?v:null),'本阶段产物目录')),small('留空则只在工作台保留结果，不写入产物文件。'),i===2?small('本阶段同时验收方案落实情况与第二阶段的开发参考文档。'):null,small(({saved:'项目配置已保存',pending:'项目配置等待自动保存…',saving:'项目配置正在保存…',error:'项目配置自动保存失败：'+configError+'。草稿已保留；请检查原因后重试，若发生冲突请先备份草稿并处理磁盘版本。'})[configStatus]),configStatus==='error'?btn('重试自动保存',()=>{configFailed.current=false;setConfigError('');setConfigStatus('pending');setRetryConfig(v=>v+1)}):null));
  // Artifact card: what this stage produced, by stage kind.
- const changeList=d.changes?.files??[];
- const artifactCard=el('aside',{...card,flex:'1 1 240px'},head('本阶段产物'+(i===1?' · 变更文件':i===0?' · 方案':' · 回复')),
-  i===1?(changeList.length?h(React.Fragment,null,small('共 '+changeList.length+' 个文件'+(d.changes.truncated?'（清单已截断）':'')+' · +'+d.changes.added+' / −'+d.changes.deleted),h('ul',{style:{margin:0,paddingLeft:18,fontSize:12,lineHeight:1.7,overflowWrap:'anywhere',maxHeight:220,overflow:'auto'}},changeList.map(f=>h('li',{key:f.display},h('span',{style:{userSelect:'text'}},f.display),' ',h('span',{style:{color:soft,fontSize:11}},'+'+f.added+' / −'+f.deleted+(f.binary?' · 二进制':'')+(f.oversized?' · 过大':''))))),small('会话中变更的文件会自动记录；切换阶段时更新。')):small('暂无变更文件。在对话中修改文件后会自动记录。'))
-  :(d.docs[i]?.rendered?h(React.Fragment,null,detail('查看完整内容',pre(d.docs[i].rendered)),small(i===0?'方案会自动记录为产物，供后续阶段作为依据。':'本阶段最新回复自动记录为产物。')):small('暂无产物。完成对话后自动记录。')),
-  i>=2?(d.docs[0]?.rendered||changeList.length?small('验收依据：'+[d.docs[0]?.rendered?'方案分析产物':null,changeList.length?'第二阶段变更文件（'+changeList.length+' 个）':null].filter(Boolean).join(' + ')):h('div',{role:'status',style:{color:soft}},'尚无验收依据：请先完成方案分析与代码实现阶段。')):null);// Bottom: passive hint only. Artifacts are captured automatically; stages switch freely via the rail.
- const footer=el('div',{display:'grid',gap:12,position:'sticky',bottom:0,background:color('bg-base'),borderTop:edge,padding:'12px 0 4px'},(i>=1&&selected.model!=='local:template')?h('button',{type:'button',disabled:execBusy||!!busy||!stageSessionId,onClick:quickExecute,style:{font:'inherit',fontSize:13,fontWeight:600,padding:'8px 16px',borderRadius:8,cursor:'pointer',justifySelf:'start',border:'1px solid var(--dsw-alias-state-business-primary)',background:'var(--dsw-alias-state-business-primary)',color:'var(--dsw-alias-bg-base)'}},execBusy?'正在发送…':execLabels[i]):null,small(storable?'每阶段的最新回复会自动记录为该阶段产物，供后续阶段作为上下文使用；全部自动保存，保存失败会提示重试。':'浏览器无法缓存编辑，保存失败时请留意提示。'));
+ // Bottom: passive hint only. Artifacts are captured automatically; stages switch freely via the rail.
+ const requirementCard=i===0?el('aside',{...card,flex:'1 1 320px'},head('需求输入 · 方案分析'),small('粘贴策划需求文档或手动输入需求内容，推送到右侧对话生成方案。'),h('textarea',{value:d.source,rows:10,'aria-label':'需求内容',placeholder:'在此粘贴策划需求文档，或手动输入需求内容…',style:field,onChange:e=>patch({source:e.target.value})}),actions(h('label',{style:{...field,width:'auto',cursor:'pointer',display:'inline-flex',alignItems:'center',gap:6}},'导入文档',h('input',{type:'file',accept:'.md,.markdown,.txt',style:{display:'none'},onChange:e=>{importRequirement(e.target.files?.[0]);e.target.value=''}}))),small('当前需求约 '+Math.ceil(new TextEncoder().encode(d.source||'').length/1024)+' KiB · 上限 512 KiB')):null;
+ const execBtn=(selected.model!=='local:template')?h('button',{type:'button',disabled:(i===0?pushBusy:execBusy)||!!busy||!stageSessionId||(i===0&&!(d.source||'').trim()),onClick:i===0?pushRequirement:quickExecute,style:{font:'inherit',fontSize:13,fontWeight:600,padding:'8px 16px',borderRadius:8,cursor:'pointer',border:'1px solid var(--dsw-alias-state-business-primary)',background:'var(--dsw-alias-state-business-primary)',color:'var(--dsw-alias-bg-base)'}},(i===0?pushBusy:execBusy)?'正在发送…':(i===0?'快速执行 · 生成方案':execLabels[i])):null;
+ const gitPushBtn=(i===3&&selected.model!=='local:template')?h('button',{type:'button',disabled:gitPushBusy||!!busy||!stageSessionId,onClick:pushChanges,style:{font:'inherit',fontSize:13,fontWeight:600,padding:'8px 16px',borderRadius:8,cursor:'pointer',border:'1px solid var(--dsw-alias-border-l2)',background:'transparent',color:'var(--dsw-alias-label-primary)'}},gitPushBusy?'正在推送…':'推送到远程'):null;
+ const footer=el('div',{display:'grid',gap:12,position:'sticky',bottom:0,background:color('bg-base'),borderTop:edge,padding:'12px 0 4px'},el('div',{display:'flex',gap:8,flexWrap:'wrap',alignItems:'center'},execBtn,gitPushBtn),small(storable?'每阶段的最新回复会自动记录为该阶段产物，供后续阶段作为上下文使用；全部自动保存，保存失败会提示重试。':'浏览器无法缓存编辑，保存失败时请留意提示。'));
   // Always split: left workflow management scrolls independently; right native chat fills height (placeholder before the stage starts).
- return el('section',{color:fg,padding:'16px clamp(16px,3vw,40px)',display:'flex',flexDirection:'column',gap:16,flex:1,minHeight:0},h('style',null,WB_CSS),titleRow,el('div',{display:'flex',gap:16,flex:1,minHeight:0},stageRail,el('div',{flex:1,minWidth:0,minHeight:0,overflow:'auto',display:'grid',gap:16,alignContent:'start'},notices,stageCols,artifactCard,jobCard,footer),el('div',{flex:3,minWidth:0,minHeight:0,display:'flex',flexDirection:'column'},stageSessionId?h(EmbeddedStageConversation,{ctx,sessionId:stageSessionId,SessionProvider,renderSlot}):h('div',{style:{flex:1,minHeight:0,display:'flex',alignItems:'center',justifyContent:'center',border:'1px dashed '+color('border-l1'),borderRadius:12,color:soft,padding:16,textAlign:'center'}},selected.model==='local:template'?'本地模式不创建会话：请在左侧选择一个 DSH 模型，会自动应用到所有阶段':'进入本阶段后自动创建会话，在此对话'))),confirmDialog);
+ return el('section',{color:fg,padding:'16px clamp(16px,3vw,40px)',display:'flex',flexDirection:'column',gap:16,flex:1,minHeight:0},h('style',null,WB_CSS),titleRow,el('div',{display:'flex',gap:16,flex:1,minHeight:0},stageRail,el('div',{flex:1,minWidth:0,minHeight:0,overflow:'auto',display:'grid',gap:16,alignContent:'start'},notices,stageCols,requirementCard,jobCard,footer),el('div',{flex:3,minWidth:0,minHeight:0,display:'flex',flexDirection:'column'},stageSessionId?h(EmbeddedStageConversation,{ctx,sessionId:stageSessionId,SessionProvider,renderSlot}):h('div',{style:{flex:1,minHeight:0,display:'flex',alignItems:'center',justifyContent:'center',border:'1px dashed '+color('border-l1'),borderRadius:12,color:soft,padding:16,textAlign:'center'}},selected.model==='local:template'?'本地模式不创建会话：请在左侧选择一个 DSH 模型，会自动应用到所有阶段':'进入本阶段后自动创建会话，在此对话'))),confirmDialog);
 }
 
 return {inject:['slots','layout','locale','uiWorkspace','workspaces','connection','remote','remote.session','sessions'],apply(ctx){

@@ -3,6 +3,7 @@ import * as fs from 'node:fs/promises';
 import {constants} from 'node:fs';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
+import {acquireLock,releaseLock} from './lock.js';
 
 const ID=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const keys=['version','workflowId','stage','phase','sessionId','requestId','status','revision'];
@@ -41,7 +42,7 @@ async function exclusive(file,data){const h=await fs.open(file,'wx',0o600);try{a
 export async function stageAttemptOp(dir,op,input={}){
  if(!['create','load','transition','restart'].includes(op)||!object(input))fail('Invalid operation');
  validIdentity(input);const meta=await project(dir),lock=path.join(meta,'.workflows.lock');
- try{await fs.mkdir(lock,{mode:0o700})}catch(e){if(e.code==='EEXIST')fail('Workflow lock held; inspect it manually');throw e}
+ await acquireLock(lock);
  try{
   const dir=await folder(meta,op==='create');if(!dir){const e=new Error('Attempt not found');e.code='ATTEMPT_NOT_FOUND';throw e}const file=path.join(dir,input.workflowId+'-'+input.stage+'.json');
   if(op==='create'){
@@ -61,7 +62,7 @@ export async function stageAttemptOp(dir,op,input={}){
   if(old.revision!==input.revision)fail('Attempt revision conflict');if(!transitions[old.status].includes(input.status))fail('Invalid status transition');if(old.revision===Number.MAX_SAFE_INTEGER)fail('Revision overflow');
   const next={...old,status:input.status,revision:old.revision+1,...(input.baseline!==undefined?{baseline:input.baseline}:{})},tmp=path.join(dir,'.attempt-'+randomUUID()+'.tmp');
   await exclusive(tmp,next);if(await readSafe(file)!==raw)fail('Attempt revision conflict');await safeDir(dir);await fs.rename(tmp,file);return next;
- }finally{await safeDir(meta);await fs.rmdir(lock)}
+ }finally{await releaseLock(lock)}
 }
 
 // Read-only reverse lookup: locate the stage attempt that owns a session id.
@@ -71,7 +72,7 @@ export async function stageAttemptOp(dir,op,input={}){
 export async function findAttemptBySession(dir,sessionId){
  if(!uuid(sessionId))fail('Invalid session id');
  const meta=await project(dir),lock=path.join(meta,'.workflows.lock');
- try{await fs.mkdir(lock,{mode:0o700})}catch(e){if(e.code==='EEXIST')fail('Workflow lock held; inspect it manually');throw e}
+ await acquireLock(lock);
  try{
   const folderPath=await folder(meta,false);if(!folderPath)return null;
   const names=(await fs.readdir(folderPath)).filter(n=>/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}-[0-3]\.json$/.test(n)).slice(0,400);
@@ -80,5 +81,5 @@ export async function findAttemptBySession(dir,sessionId){
    if(record.sessionId===sessionId)return {workflowId:record.workflowId,stage:record.stage,status:record.status,phase:record.phase};
   }
   return null;
- }finally{await safeDir(meta);await fs.rmdir(lock)}
+ }finally{await releaseLock(lock)}
 }

@@ -179,7 +179,7 @@ export function createStageSessionController({ sessionController, agents, attemp
     // (constraints + prior approved artifacts). inject does not wake the driver,
     // so the user's first chat message is the first turn. Fail-closed: a failed
     // prepare marks the attempt failed and never fabricates a result.
-    async prepare({ workflowId, stage, cwd, rules, documents, model, signal }) {
+    async prepare({ workflowId, stage, cwd, rules, documents, model, artifactDir, signal }) {
       if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) throw Error('工作目录必须是绝对路径。');
       if (!model || typeof model.provider !== 'string' || !model.provider.trim() || typeof model.model !== 'string' || !model.model.trim()) throw Error('必须明确选择模型。');
       signal ??= new AbortController().signal;
@@ -206,7 +206,7 @@ export function createStageSessionController({ sessionController, agents, attemp
           agent = agents.get(sessionId);
         }
         if (!agent || typeof agent.inject !== 'function') throw Error('会话 Agent 不可用，无法注入阶段约束。');
-        const text = buildStageContext({ stage, rules, documents }) + '\n\n【安全约束】未经用户明确授权，不得执行 Git 提交或推送；遵守宿主权限和审批，不得绕过。';
+        const text = buildStageContext({ stage, rules, documents }) + (typeof artifactDir==='string'&&artifactDir?'\n\n【本阶段产物归档根目录（相对项目根目录）】'+artifactDir:'') + '\n\n【安全约束】未经用户明确授权，不得执行 Git 提交或推送；遵守宿主权限和审批，不得绕过。';
         await agent.inject({ content: [{ type: 'text', text }], source: { kind: 'workbench-stage' } });
         const st = await sessionController.state({ sessionId }, signal);
         await attemptOp(cwd, 'transition', { workflowId, stage, revision: intent.revision, status: 'started', baseline: Number.isSafeInteger(st?.cursor) && st.cursor >= 0 ? st.cursor : 0 });
@@ -219,7 +219,7 @@ export function createStageSessionController({ sessionController, agents, attemp
     },
     // Quick-execute stages 2-4: refresh the prior-artifact context, then send a
     // kickoff instruction to the stage's existing session.
-    async execute({ workflowId, stage, cwd, rules, documents, signal }) {
+    async execute({ workflowId, stage, cwd, rules, documents, artifactDir, signal }) {
       if (!Number.isInteger(stage) || stage < 1 || stage > 3) throw Error('快速执行仅支持第 2-4 阶段。');
       const attempt = await loadAttempt(cwd, workflowId, stage);
       if (!attempt) throw Error('请先进入本阶段创建会话，再快速执行。');
@@ -230,11 +230,11 @@ export function createStageSessionController({ sessionController, agents, attemp
       // constraint was already injected at prepare).
       const agent = agents.get(sessionId);
       if (agent && typeof agent.inject === 'function') {
-        try { await agent.inject({ content: [{ type: 'text', text: buildStageContext({ stage, rules, documents }) }], source: { kind: 'workbench-stage' } }); }
+        try { await agent.inject({ content: [{ type: 'text', text: buildStageContext({ stage, rules, documents }) + (typeof artifactDir==='string'&&artifactDir?'\n\n【本阶段产物归档根目录（相对项目根目录）】'+artifactDir:'') }], source: { kind: 'workbench-stage' } }); }
         catch { /* context already present from prepare */ }
       }
       const kickoff = {
-        1: '请基于已提供的第一阶段方案产物开始实际编码实现：逐项落实方案、真实修改相应文件（不要只给示例或占位）。完成后明确列出你实际改动的文件清单。',
+        1: '请基于已提供的第一阶段方案产物开始实际编码实现：逐项落实方案、真实修改相应文件（不要只给示例或占位）。只做编码实现，不要执行方案中的验收或测试验证（那是第三阶段的职责），方案里的验收标准仅用于理解目标。改动内容提炼按工作台统一规范归档到注入上下文给出的本阶段产物目录（artifactDir）：按子系统/模块归入子目录、用模块名命名、合并同类改动，不新建笼统的"标题-日期-uuid"式文件。完成后明确列出你实际改动的文件清单。',
         2: '请基于已提供的第二阶段变更文件清单进行验收：对照第一阶段方案，核对这些改动是否正确、完整，有无遗漏或越界，检查关键边界与回归风险，并给出明确的验收结论。',
         3: '我已知晓并授权本次提交。请提交本次改动的文件（以第二阶段变更文件清单为准）：先核对将要提交的内容并生成提交说明，然后执行本地提交；未经我另行明确要求，不要推送到远程。',
       }[stage];
@@ -242,6 +242,38 @@ export function createStageSessionController({ sessionController, agents, attemp
       const accepted = await sessionController.prompt({ sessionId, requestId, mode: 'queue', content: [{ type: 'text', text: kickoff }] }, signal);
       if (accepted?.accepted !== true) throw Error('宿主未确认接收执行指令。');
       return { sessionId, requestId };
+    },
+    // Send user-provided content (e.g. the stage-1 requirement) to the stage session.
+    async send({ workflowId, stage, cwd, text, signal }) {
+      if (typeof text !== 'string' || !text.trim()) throw Error('请输入需求内容。');
+      const attempt = await loadAttempt(cwd, workflowId, stage);
+      if (!attempt) throw Error('请先进入本阶段创建会话。');
+      const sessionId = attempt.sessionId;
+      signal ??= new AbortController().signal;
+      const requestId = randomUUID();
+      const accepted = await sessionController.prompt({ sessionId, requestId, mode: 'queue', content: [{ type: 'text', text }] }, signal);
+      if (accepted?.accepted !== true) throw Error('宿主未确认接收。');
+      return { sessionId, requestId };
+    },
+    // Sync a stage session's model when the workbench stage model changes. A
+    // session picks its model at prepare; an existing session must be re-selected.
+    async setModel({ workflowId, stage, cwd, provider, model }) {
+      if (typeof provider !== 'string' || !provider.trim() || typeof model !== 'string' || !model.trim()) throw Error('模型配置无效。');
+      const attempt = await loadAttempt(cwd, workflowId, stage);
+      if (!attempt) return { sessionId: null, synced: false };
+      const sessionId = attempt.sessionId;
+      const agent = agents.get(sessionId);
+      if (agent?.model && typeof agent.model.select === 'function') {
+        await agent.model.select({ provider, model });
+        return { sessionId, synced: true };
+      }
+      if (typeof sessionController.selectModel === 'function') {
+        const priorDefault = defaultModel?.currentSelection?.();
+        await sessionController.selectModel({ sessionId, provider, model });
+        if (priorDefault && typeof defaultModel?.saveSelection === 'function') { try { await defaultModel.saveSelection({ ...priorDefault }); } catch { /* best-effort */ } }
+        return { sessionId, synced: true };
+      }
+      return { sessionId, synced: false };
     },
     // Latest assistant reply text for manual result capture (no auto polling).
     async latest({ workflowId, stage, cwd, signal }) {

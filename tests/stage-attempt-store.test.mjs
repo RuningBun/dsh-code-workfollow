@@ -6,6 +6,7 @@ import os from 'node:os';
 import {randomUUID} from 'node:crypto';
 import {spawn} from 'node:child_process';
 import {stageAttemptOp, findAttemptBySession} from '../src/host/stage-attempt-store.js';
+import {LOCK_DEFAULTS} from '../src/host/lock.js';
 
 async function project(t){
   const base=await fs.realpath(os.tmpdir()),p=await fs.mkdtemp(path.join(base,'attempt-test-'));
@@ -86,6 +87,7 @@ test('missing attempts are distinguishable from corrupt records',async t=>{
 });
 
 test('a held workflow lock fails closed and is not auto-removed',async t=>{
+  LOCK_DEFAULTS.timeoutMs=150;t.after(()=>{LOCK_DEFAULTS.timeoutMs=8000});
   const p=await project(t),w=randomUUID(),lock=path.join(p,'.dsh','work-follow','.workflows.lock');
   await fs.mkdir(lock);
   await assert.rejects(stageAttemptOp(p,'create',intent(w,0)),/lock/i);
@@ -131,6 +133,7 @@ test('reverse lookup returns null without an attempt folder and rejects a bad id
 });
 
 test('reverse lookup skips corrupt records and fails closed on a held lock',async t=>{
+  LOCK_DEFAULTS.timeoutMs=150;t.after(()=>{LOCK_DEFAULTS.timeoutMs=8000});
   const p=await project(t),w=randomUUID();
   const a=await stageAttemptOp(p,'create',intent(w,0));
   await fs.writeFile(path.join(p,'.dsh','work-follow','stage-attempts',w+'-1.json'),'{');
