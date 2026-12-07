@@ -8,7 +8,7 @@ const FAILED_TURN_KINDS=new Set(['aborted','error','blocked','interrupted','fork
 // Durable start intents live in stage-attempt-store; this controller never keeps
 // session/request ids only in memory. An in-flight (intent/started) attempt is
 // never re-dispatched automatically; reconciliation is left to the caller.
-export function createStageSessionController({ sessionController, agents, attemptOp, defaultModel, workspaceRegistry }) {
+export function createStageSessionController({ sessionController, agents, attemptOp, defaultModel, workspaceRegistry, workspaceChanges }) {
   if (!sessionController || !agents || typeof attemptOp !== 'function') throw Error('缺少会话依赖。');
 
   async function loadAttempt(cwd, workflowId, stage) {
@@ -235,6 +235,79 @@ export function createStageSessionController({ sessionController, agents, attemp
         beforeSeq = Math.min(...evs.map(e => e.seq));
       }
       return { sessionId, text: '', seq: null };
+    },
+    // Changed files of a stage session, from DSH's own per-turn `workspace/changes`
+    // events (git-backed, relative to the session cwd). De-duplicated across turns.
+    async changes({ workflowId, stage, cwd, signal }) {
+      const attempt = await loadAttempt(cwd, workflowId, stage);
+      if (!attempt) throw Error('阶段会话不存在。');
+      if (!workspaceChanges || typeof workspaceChanges.summary !== 'function') throw Error('当前 DSH 未提供工作区变更记录。');
+      if (typeof sessionController.events !== 'function') throw Error('当前 DSH 不支持读取会话记录。');
+      signal ??= new AbortController().signal;
+      const sessionId = attempt.sessionId;
+      const seqs = [];
+      let beforeSeq;
+      for (let guard = 0; guard < 20; guard++) {
+        const page = await sessionController.events({ address: { kind: 'session', sessionId }, maxMessages: 200, ...(beforeSeq !== undefined ? { beforeSeq } : {}) }, signal);
+        const evs = (page.records ?? []).map(r => r.event).filter(Boolean);
+        for (const e of evs) if (e.type === 'workspace/changes') seqs.push(e.seq);
+        if (page.hasMore !== true || !evs.length) break;
+        beforeSeq = Math.min(...evs.map(e => e.seq));
+      }
+      const files = new Map();
+      let added = 0, deleted = 0, truncated = false;
+      for (const seq of seqs) {
+        const summary = workspaceChanges.summary(sessionId, seq);
+        if (!summary) continue;
+        added += summary.added; deleted += summary.deleted;
+        if (summary.total > summary.files.length) truncated = true;
+        for (const f of summary.files) {
+          const key = f.display ?? f.path;
+          const prev = files.get(key);
+          files.set(key, { path: f.path, display: f.display ?? f.path, added: (prev?.added ?? 0) + f.added, deleted: (prev?.deleted ?? 0) + f.deleted, ...(f.binary ? { binary: true } : {}), ...(f.oversized ? { oversized: true } : {}) });
+        }
+      }
+      return { sessionId, files: [...files.values()], added, deleted, truncated };
+    },
+    // Session ids bound to a workflow's four stages (for cleanup on workflow delete).
+    async sessions({ workflowId, cwd }) {
+      const out = [];
+      for (let stage = 0; stage < 4; stage++) {
+        const attempt = await loadAttempt(cwd, workflowId, stage);
+        if (attempt?.sessionId) out.push({ stage, sessionId: attempt.sessionId });
+      }
+      return out;
+    },
+    // Stop any session of this workflow that is ACTUALLY running right now.
+    // The durable attempt status is only a start intent marker and stays
+    // 'started' for the session's whole lifetime, so it cannot answer this.
+    // Returns the stopped sessions; a session that fails to stop is reported
+    // so the caller can decide instead of silently deleting a live session.
+    async stopRunning({ workflowId, cwd, signal }) {
+      const stopped = [], unstoppable = [];
+      for (let stage = 0; stage < 4; stage++) {
+        const attempt = await loadAttempt(cwd, workflowId, stage);
+        if (!attempt) continue;
+        const sessionId = attempt.sessionId;
+        const live = async () => {
+          try { return await sessionController.state({ sessionId }, signal ?? new AbortController().signal); }
+          catch { return null; }
+        };
+        let state = await live();
+        if (!(state?.running || state?.pendingInput?.length || state?.queue?.length)) continue;
+        try { await sessionController.cancel({ sessionId }); }
+        catch (error) { unstoppable.push({ stage, sessionId, message: error.message || '停止失败' }); continue; }
+        // Give the driver time to settle so the archive never races a live turn.
+        let settled = false;
+        for (let n = 0; n < 40; n++) {
+          await new Promise(r => setTimeout(r, 100));
+          state = await live();
+          if (!state || !(state.running || state.pendingInput?.length || state.queue?.length)) { settled = true; break; }
+        }
+        if (settled) stopped.push({ stage, sessionId });
+        else unstoppable.push({ stage, sessionId, message: '会话未能及时停止' });
+      }
+      return { stopped, unstoppable };
     },
   };
 }

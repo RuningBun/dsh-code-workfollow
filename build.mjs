@@ -7,6 +7,7 @@ const React=require('react'), h=React.createElement;
 ${(await readFile(path('./src/shared/plan-revision.js'),'utf8')).replace('export function revisePlan','function revisePlan')}
 ${(await readFile(path('./src/shared/history-policy.js'),'utf8')).replaceAll('export function ','function ')}
 ${(await readFile(path('./src/shared/session-output.js'),'utf8')).replaceAll('export function ','function ')}
+${await readFile(path('./src/client/confirm.part.js'),'utf8')}
 ${await readFile(path('./src/client/history.part.js'),'utf8')}
 ${await readFile(path('./src/client/project.part.js'),'utf8')}
 

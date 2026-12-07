@@ -77,13 +77,14 @@ test('idle and old output cannot prove this request completed',async t=>{
   await assert.rejects(c.start(args(p,w)),/进行中/);
 });
 
-test('stages are independent and require approved prior artifacts',async t=>{
+test('stages are independent and open without requiring prior artifacts',async t=>{
   const p=await project(t),calls=[],{sessionController,agents}=fakeHost(calls);
   const c=createStageSessionController({sessionController,agents,attemptOp:stageAttemptOp,workspaceRegistry:{list:()=>[{id:'workspace-1',path:p,attachSession:async()=>{}}]}});
   const w=randomUUID(),s0=await c.start(args(p,w,0));
-  await assert.rejects(c.start(args(p,w,1)),/已批准/);
-  const s1=await c.start(args(p,w,1,{documents:[{approved:true,content:'方案'}]}));
+  const s1=await c.start(args(p,w,1));
   assert.notEqual(s0.sessionId,s1.sessionId);
+  const s2=await c.start(args(p,w,2,{documents:[{approved:true,stage:0,content:'方案'},{approved:true,stage:1,content:'实现'}]}));
+  assert.notEqual(s1.sessionId,s2.sessionId);
 });
 
 test('requires explicit approval and a valid model before any side effect',async t=>{
@@ -254,4 +255,31 @@ test('latest returns empty text when the session has no assistant reply',async t
   sessionController.events=async(req,signal)=>{signal.throwIfAborted();return {cursor:0,hasMore:false,records:[]}};
   const r=await c.latest({workflowId:w,stage:0,cwd:p});
   assert.equal(r.text,'');
+});
+
+test('changes aggregates workspace/changes summaries into a de-duplicated file list',async t=>{
+  const p=await project(t),calls=[],{sessionController,agents}=fakeHost(calls);
+  const summaries={
+    10:{added:5,deleted:1,total:2,files:[{path:'src/a.ts',display:'src/a.ts',added:5,deleted:1},{path:'src/b.ts',display:'src/b.ts',added:0,deleted:0,binary:true}]},
+    20:{added:3,deleted:2,total:1,files:[{path:'src/a.ts',display:'src/a.ts',added:3,deleted:2}]},
+  };
+  const workspaceChanges={summary:(_id,seq)=>summaries[seq]};
+  const c=createStageSessionController({sessionController,agents,attemptOp:stageAttemptOp,workspaceRegistry:{list:()=>[{id:'workspace-1',path:p,attachSession:async()=>{}}]},workspaceChanges});
+  const w=randomUUID();await c.start(args(p,w,1));
+  sessionController.events=async(req,signal)=>{signal.throwIfAborted();return {cursor:20,hasMore:false,records:[
+    {type:'event',event:{type:'workspace/changes',seq:20,data:{turn:2}}},
+    {type:'event',event:{type:'workspace/changes',seq:10,data:{turn:1}}},
+  ]}};
+  const r=await c.changes({workflowId:w,stage:1,cwd:p});
+  assert.equal(r.files.length,2);
+  assert.deepEqual(r.files[0],{path:'src/a.ts',display:'src/a.ts',added:8,deleted:3});
+  assert.equal(r.files[1].binary,true);
+  assert.equal(r.added,8);assert.equal(r.deleted,3);assert.equal(r.truncated,false);
+});
+
+test('changes fails clearly when the host provides no workspace-change service',async t=>{
+  const p=await project(t),calls=[],{sessionController,agents}=fakeHost(calls);
+  const c=createStageSessionController({sessionController,agents,attemptOp:stageAttemptOp,workspaceRegistry:{list:()=>[{id:'workspace-1',path:p,attachSession:async()=>{}}]}});
+  const w=randomUUID();await c.start(args(p,w,1));
+  await assert.rejects(c.changes({workflowId:w,stage:1,cwd:p}),/变更记录/);
 });
