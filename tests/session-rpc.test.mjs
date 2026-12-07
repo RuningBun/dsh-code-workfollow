@@ -20,7 +20,7 @@ async function project(t){
 function harness(){
   const calls=[],sessions=new Map(),archived=[],running=new Set();let currentDir;
   const sc={
-    async create(x){calls.push(['create',x.sessionId]);sessions.set(x.sessionId,{model:{async select(m){calls.push(['select',m])}}});return{sessionId:x.sessionId};},
+    async create(x){calls.push(['create',x.sessionId]);sessions.set(x.sessionId,{model:{async select(m){calls.push(['select',m])}},inject:async(...a)=>{calls.push(['inject',x.sessionId,...a])}});return{sessionId:x.sessionId};},
     async prompt(x){calls.push(['prompt',x.requestId,x.content?.[0]?.text]);return{accepted:true};},
     async state(x){return{sessionId:x.sessionId,cursor:0,active:running.has(x.sessionId),running:running.has(x.sessionId),pendingInput:[],queue:[]};},
     async wait(){return{reason:'idle',state:{cursor:0,running:false,pendingInput:[],queue:[]},output:{records:[{type:'event',event:{type:'assistant/message',seq:0,data:{message:{content:[{type:'reasoning',text:'推理'},{type:'text',text:'塔升级方案正文'}]}}}}],truncated:false}};},
@@ -45,6 +45,27 @@ test('session/start dispatches an independent session for an approved-ready stag
   assert.equal(calls.filter(x=>x[0]==='prompt').length,1);
   const a=await invoke('session/attempt',p,{workflowId:w.id,stage:0});
   assert.equal(a.value.status,'started');
+});
+
+test('session/prepare creates all four stage sessions for a fresh workflow',async t=>{
+  const p=await project(t),{invoke,calls}=harness();
+  const w=await historyOp(p,'create',{name:'新工作流',state:blank()});
+  for(const stage of [0,1,2,3]){
+    const r=await invoke('session/prepare',p,{workflowId:w.id,stage});
+    assert.equal(r.ok,true,'stage '+stage+': '+JSON.stringify(r.error));
+    assert.ok(r.value.sessionId);
+  }
+  assert.equal(new Set(calls.filter(x=>x[0]==='create').map(x=>x[1])).size,4);
+});
+
+test('session/prepare is not blocked by a stale client config revision',async t=>{
+  const p=await project(t),{invoke}=harness();
+  const w=await historyOp(p,'create',{name:'新工作流',state:blank()});
+  // A revision the client cached before an unrelated config save must not stop
+  // session creation: the host reads the real config from disk.
+  const r=await invoke('session/prepare',p,{workflowId:w.id,stage:1,configRevision:'stale-revision'});
+  assert.equal(r.ok,true,JSON.stringify(r.error));
+  assert.ok(r.value.sessionId);
 });
 
 test('session/start opens a later stage without requiring prior approval',async t=>{
@@ -111,19 +132,17 @@ test('stage-0 revision passes the saved current plan and feedback into the sessi
   assert.ok(prompt[2].includes('请缩小范围'));
 });
 
-test('deleting a workflow stops its running session first, then deletes',async t=>{
-  const p=await project(t),{invoke,running,calls,archived}=harness();
+test('deleting a workflow archives its running session with stopActivity, never refused',async t=>{
+  const p=await project(t),{invoke,running,archived}=harness();
   const w=await historyOp(p,'create',{name:'塔升级',state:blank()});
   const start=await invoke('session/start',p,{workflowId:w.id,stage:0});
   assert.equal(start.ok,true);
-  // The attempt marker stays 'started' for the session's whole lifetime, so the
-  // decision must use the session's real running state, never that marker.
   running.add(start.value.sessionId);
   // Deletion is an explicit user intent: it must not be refused by session state.
+  // archiveSession(stopActivity:true) stops the session's work as part of archiving.
   const del=await invoke('history/delete',p,{id:w.id,revision:w.revision});
   assert.equal(del.ok,true,JSON.stringify(del.error));
-  assert.ok(calls.some(x=>x[0]==='cancel'&&x[1]===start.value.sessionId),'running session is cancelled first');
-  assert.deepEqual(archived.map(x=>x[0]),[start.value.sessionId]);
+  assert.deepEqual(archived,[[start.value.sessionId,true]]);
   await assert.rejects(historyOp(p,'load',{id:w.id}),/不存在/);
 });
 
@@ -160,4 +179,19 @@ test('deleting a workflow archives the sessions it created',async t=>{
   assert.equal(archived.length,2);
   assert.ok(archived.every(([,stop])=>stop===true));
   await assert.rejects(historyOp(p,'load',{id:w.id}),/不存在/);
+});
+
+test('session/execute kicks off a prepared stage 2-4 session and guards prerequisites',async t=>{
+  const p=await project(t),{invoke,calls}=harness();
+  const w=await historyOp(p,'create',{name:'流',state:blank()});
+  const early=await invoke('session/execute',p,{workflowId:w.id,stage:1});
+  assert.equal(early.ok,false);assert.match(early.error.message,/先进入本阶段/);
+  const s0=await invoke('session/execute',p,{workflowId:w.id,stage:0});
+  assert.equal(s0.ok,false);assert.match(s0.error.message,/2-4/);
+  await invoke('session/prepare',p,{workflowId:w.id,stage:1});
+  const r=await invoke('session/execute',p,{workflowId:w.id,stage:1});
+  assert.equal(r.ok,true,JSON.stringify(r.error));
+  const prompts=calls.filter(x=>x[0]==='prompt');
+  assert.ok(prompts.length>=1);
+  assert.match(prompts.at(-1)[2],/编码实现/);
 });

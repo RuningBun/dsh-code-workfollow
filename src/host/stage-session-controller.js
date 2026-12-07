@@ -217,6 +217,32 @@ export function createStageSessionController({ sessionController, agents, attemp
         e.sessionId = sessionId; throw e;
       }
     },
+    // Quick-execute stages 2-4: refresh the prior-artifact context, then send a
+    // kickoff instruction to the stage's existing session.
+    async execute({ workflowId, stage, cwd, rules, documents, signal }) {
+      if (!Number.isInteger(stage) || stage < 1 || stage > 3) throw Error('快速执行仅支持第 2-4 阶段。');
+      const attempt = await loadAttempt(cwd, workflowId, stage);
+      if (!attempt) throw Error('请先进入本阶段创建会话，再快速执行。');
+      const sessionId = attempt.sessionId;
+      signal ??= new AbortController().signal;
+      // Refresh context so the latest prior artifacts are available even if they
+      // changed after the session was first prepared (best-effort; the safety
+      // constraint was already injected at prepare).
+      const agent = agents.get(sessionId);
+      if (agent && typeof agent.inject === 'function') {
+        try { await agent.inject({ content: [{ type: 'text', text: buildStageContext({ stage, rules, documents }) }], source: { kind: 'workbench-stage' } }); }
+        catch { /* context already present from prepare */ }
+      }
+      const kickoff = {
+        1: '请基于已提供的第一阶段方案产物开始实际编码实现：逐项落实方案、真实修改相应文件（不要只给示例或占位）。完成后明确列出你实际改动的文件清单。',
+        2: '请基于已提供的第二阶段变更文件清单进行验收：对照第一阶段方案，核对这些改动是否正确、完整，有无遗漏或越界，检查关键边界与回归风险，并给出明确的验收结论。',
+        3: '我已知晓并授权本次提交。请提交本次改动的文件（以第二阶段变更文件清单为准）：先核对将要提交的内容并生成提交说明，然后执行本地提交；未经我另行明确要求，不要推送到远程。',
+      }[stage];
+      const requestId = randomUUID();
+      const accepted = await sessionController.prompt({ sessionId, requestId, mode: 'queue', content: [{ type: 'text', text: kickoff }] }, signal);
+      if (accepted?.accepted !== true) throw Error('宿主未确认接收执行指令。');
+      return { sessionId, requestId };
+    },
     // Latest assistant reply text for manual result capture (no auto polling).
     async latest({ workflowId, stage, cwd, signal }) {
       const attempt = await loadAttempt(cwd, workflowId, stage);
@@ -277,37 +303,6 @@ export function createStageSessionController({ sessionController, agents, attemp
         if (attempt?.sessionId) out.push({ stage, sessionId: attempt.sessionId });
       }
       return out;
-    },
-    // Stop any session of this workflow that is ACTUALLY running right now.
-    // The durable attempt status is only a start intent marker and stays
-    // 'started' for the session's whole lifetime, so it cannot answer this.
-    // Returns the stopped sessions; a session that fails to stop is reported
-    // so the caller can decide instead of silently deleting a live session.
-    async stopRunning({ workflowId, cwd, signal }) {
-      const stopped = [], unstoppable = [];
-      for (let stage = 0; stage < 4; stage++) {
-        const attempt = await loadAttempt(cwd, workflowId, stage);
-        if (!attempt) continue;
-        const sessionId = attempt.sessionId;
-        const live = async () => {
-          try { return await sessionController.state({ sessionId }, signal ?? new AbortController().signal); }
-          catch { return null; }
-        };
-        let state = await live();
-        if (!(state?.running || state?.pendingInput?.length || state?.queue?.length)) continue;
-        try { await sessionController.cancel({ sessionId }); }
-        catch (error) { unstoppable.push({ stage, sessionId, message: error.message || '停止失败' }); continue; }
-        // Give the driver time to settle so the archive never races a live turn.
-        let settled = false;
-        for (let n = 0; n < 40; n++) {
-          await new Promise(r => setTimeout(r, 100));
-          state = await live();
-          if (!state || !(state.running || state.pendingInput?.length || state.queue?.length)) { settled = true; break; }
-        }
-        if (settled) stopped.push({ stage, sessionId });
-        else unstoppable.push({ stage, sessionId, message: '会话未能及时停止' });
-      }
-      return { stopped, unstoppable };
     },
   };
 }

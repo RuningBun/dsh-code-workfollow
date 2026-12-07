@@ -37,7 +37,13 @@ async function perform(dir,op,input){const {meta}=await location(dir);if(!obj(in
  }
  if(op==='load'){if(!folder)fail('工作流不存在。');return (await loadRecord(folder,input.id)).value}
  if(op==='delete'){
-  if(!folder)fail('工作流不存在。');const id=validateId(input.id);if(!Number.isSafeInteger(input.revision)||input.revision<1)fail('版本无效。');const old=await loadRecord(folder,id);if(old.value.revision!==input.revision)fail('工作流已在其他位置更新，请重新加载。');if((await loadRecord(folder,id)).raw!==old.raw)fail('工作流已在其他位置更新，请重新加载。');await safeDir(folder);await fs.unlink(path.join(folder,id+'.json'));return {id,deleted:true};
+  // Deletion is an explicit destructive intent: remove by id, idempotently.
+  // Do NOT enforce the client's revision — auto-save keeps bumping it, so a
+  // stale list revision must not block deletion (that made workflows reappear).
+  // Integrity/safety checks still apply; only a genuinely absent file is a no-op.
+  if(!folder)fail('工作流不存在。');const id=validateId(input.id);const file=path.join(folder,id+'.json');
+  try{await fs.stat(file)}catch(e){if(e.code==='ENOENT')return {id,deleted:true};throw e}
+  await loadRecord(folder,id);await safeDir(folder);await fs.unlink(file);return {id,deleted:true};
  }
  if(op==='save'){
   if(!folder)fail('工作流不存在。');const id=validateId(input.id),state=validateWorkflowState(copyState(input.state));if(!Number.isSafeInteger(input.revision)||input.revision<1)fail('版本无效。');const old=await loadRecord(folder,id);if(old.value.revision!==input.revision)fail('工作流已在其他位置更新，请重新加载。');if(old.value.revision===Number.MAX_SAFE_INTEGER)fail('工作流版本已达上限。');const next={...old.value,...(input.name===undefined?{}:{name:validName(input.name)}),state,updatedAt:Math.max(Date.now(),old.value.updatedAt),revision:old.value.revision+1};const tmp=path.join(folder,'.workflow-'+randomUUID()+'.tmp');try{await exclusive(tmp,encode(next));if((await loadRecord(folder,id)).raw!==old.raw)fail('工作流已在其他位置更新，请重新加载。');await safeDir(folder);await fs.rename(tmp,path.join(folder,id+'.json'));return next}finally{await fs.unlink(tmp).catch(e=>{if(e.code!=='ENOENT')throw e})}

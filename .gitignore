@@ -6,3 +6,5 @@ node_modules/
 !.env.example
 .DS_Store
 Thumbs.db
+# Local workbench runtime state (workflows / stage sessions), not source
+.dsh/
