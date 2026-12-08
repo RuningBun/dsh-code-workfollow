@@ -221,6 +221,8 @@ test('prepare creates a session and injects context with zero prompt; idempotent
   const r=await c.prepare({workflowId:w,stage:0,cwd:p,rules:'规则',documents:[],model:{provider:'p',model:'m'}});
   assert.ok(r.sessionId);assert.equal(r.reused,false);
   assert.equal(calls.filter(x=>x[0]==='inject').length,1);
+  const injected=calls.find(x=>x[0]==='inject')[2];
+  assert.equal(injected.role,'user');assert.match(injected.id,/^[0-9a-f-]{36}$/);
   assert.equal(calls.filter(x=>x[0]==='prompt').length,0);
   const r2=await c.prepare({workflowId:w,stage:0,cwd:p,rules:'规则',documents:[],model:{provider:'p',model:'m'}});
   assert.equal(r2.sessionId,r.sessionId);assert.equal(r2.reused,true);

@@ -40,7 +40,7 @@ async function exclusive(file,data){const h=await fs.open(file,'wx',0o600);try{a
 
 // Operations serialize with history-store's cross-process lock. A stale lock requires manual inspection.
 export async function stageAttemptOp(dir,op,input={}){
- if(!['create','load','transition','restart'].includes(op)||!object(input))fail('Invalid operation');
+ if(!['create','load','transition','restart','delete'].includes(op)||!object(input))fail('Invalid operation');
  validIdentity(input);const meta=await project(dir),lock=path.join(meta,'.workflows.lock');
  await acquireLock(lock);
  try{
@@ -50,6 +50,11 @@ export async function stageAttemptOp(dir,op,input={}){
    const record=validRecord({version:1,...input,status:'intent',revision:1});await exclusive(file,record);return record;
   }
   if(op==='load'){if(!exact(input,['workflowId','stage']))fail('Invalid load input');return await load(file,input)}
+  if(op==='delete'){
+   if(!exact(input,['workflowId','stage']))fail('Invalid delete input');
+   if(!await stat(file))return {deleted:false};
+   await load(file,input);await safeDir(dir);await fs.unlink(file);return {deleted:true};
+  }
   if(op==='restart'){
    if(!exact(input,['workflowId','stage','revision','requestId','sessionId','phase'])||!Number.isSafeInteger(input.revision)||input.revision<1||!uuid(input.requestId)||!uuid(input.sessionId))fail('Invalid restart input');
    const raw=await readSafe(file),old=validRecord(JSON.parse(raw));if(old.workflowId!==input.workflowId||old.stage!==input.stage)fail('Attempt identity mismatch');

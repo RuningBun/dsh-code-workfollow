@@ -51,7 +51,7 @@ function EmbeddedStageConversation({ctx,sessionId,SessionProvider,renderSlot}){
  if(!reference||reference.sessionId!==sessionId)return h('div',{role:'status'},'正在连接阶段会话…');
  // Defensive: never hand React an undefined component type (prior #130 crash).
  if(typeof SessionProvider!=='function'||typeof renderSlot!=='function')return h('div',{role:'alert'},'当前 DSH 未提供会话嵌入渲染位。');
- return h('div',{style:{flex:1,minHeight:0,display:'flex',flexDirection:'column',overflow:'hidden',border:'1px solid var(--dsw-alias-border-l1)',borderRadius:12}},h(SessionProvider,{session:reference},renderSlot('workbench.stage.conversation',{})));
+ return h('div',{className:'workbench-native-chat',style:{flex:1,minHeight:0,display:'flex',flexDirection:'column',overflow:'hidden',border:'1px solid var(--dsw-alias-border-l1)',borderRadius:12}},h(SessionProvider,{session:reference},renderSlot('workbench.stage.conversation',{})));
 }
 // Layer 2 occupant: session-scoped standard props are bound by the renderer at
 // this slot position; phase/hero follow the shipped ConversationSlotPanel formula.

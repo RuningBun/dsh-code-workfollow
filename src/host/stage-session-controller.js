@@ -207,7 +207,7 @@ export function createStageSessionController({ sessionController, agents, attemp
         }
         if (!agent || typeof agent.inject !== 'function') throw Error('会话 Agent 不可用，无法注入阶段约束。');
         const text = buildStageContext({ stage, rules, documents }) + (typeof artifactDir==='string'&&artifactDir?'\n\n【本阶段产物归档根目录（相对项目根目录）】'+artifactDir:'') + '\n\n【安全约束】未经用户明确授权，不得执行 Git 提交或推送；遵守宿主权限和审批，不得绕过。';
-        await agent.inject({ content: [{ type: 'text', text }], source: { kind: 'workbench-stage' } });
+        await agent.inject({ id: randomUUID(), role: 'user', content: [{ type: 'text', text }], source: { kind: 'workbench-stage' } });
         const st = await sessionController.state({ sessionId }, signal);
         await attemptOp(cwd, 'transition', { workflowId, stage, revision: intent.revision, status: 'started', baseline: Number.isSafeInteger(st?.cursor) && st.cursor >= 0 ? st.cursor : 0 });
         return { sessionId, reused: false, status: 'started' };
@@ -230,7 +230,7 @@ export function createStageSessionController({ sessionController, agents, attemp
       // constraint was already injected at prepare).
       const agent = agents.get(sessionId);
       if (agent && typeof agent.inject === 'function') {
-        try { await agent.inject({ content: [{ type: 'text', text: buildStageContext({ stage, rules, documents }) + (typeof artifactDir==='string'&&artifactDir?'\n\n【本阶段产物归档根目录（相对项目根目录）】'+artifactDir:'') }], source: { kind: 'workbench-stage' } }); }
+        try { await agent.inject({ id: randomUUID(), role: 'user', content: [{ type: 'text', text: buildStageContext({ stage, rules, documents }) + (typeof artifactDir==='string'&&artifactDir?'\n\n【本阶段产物归档根目录（相对项目根目录）】'+artifactDir:'') }], source: { kind: 'workbench-stage' } }); }
         catch { /* context already present from prepare */ }
       }
       const kickoff = {

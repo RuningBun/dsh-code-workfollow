@@ -178,6 +178,7 @@ test('deleting a workflow archives the sessions it created',async t=>{
   assert.equal(del.ok,true,JSON.stringify(del.error));
   assert.equal(archived.length,2);
   assert.ok(archived.every(([,stop])=>stop===true));
+  for(const stage of [0,1])await assert.rejects(stageAttemptOp(p,'load',{workflowId:w.id,stage}),e=>e.code==='ATTEMPT_NOT_FOUND');
   await assert.rejects(historyOp(p,'load',{id:w.id}),/不存在/);
 });
 
