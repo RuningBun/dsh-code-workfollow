@@ -241,15 +241,22 @@ test('prepare failure marks the attempt failed and fabricates nothing',async t=>
 test('latest returns the newest non-empty assistant text',async t=>{
   const p=await project(t),calls=[],{sessionController,agents}=fakeHost(calls);
   const c=createStageSessionController({sessionController,agents,attemptOp:stageAttemptOp,workspaceRegistry:{list:()=>[{id:'workspace-1',path:p,attachSession:async()=>{}}]}});
-  const w=randomUUID();await c.start(args(p,w));
+  const w=randomUUID();await c.start(args(p,w,1));
   sessionController.events=async(req,signal)=>{signal.throwIfAborted();return {cursor:3,hasMore:false,records:[
     {type:'event',event:{type:'assistant/message',seq:1,data:{message:{content:[{type:'text',text:'旧回复'}]}}}},
     {type:'event',event:{type:'assistant/message',seq:3,data:{message:{content:[{type:'text',text:'最新回复'}]}}}},
   ]}};
-  const r=await c.latest({workflowId:w,stage:0,cwd:p});
+  const r=await c.latest({workflowId:w,stage:1,cwd:p});
   assert.equal(r.text,'最新回复');
 });
 
+test('stage-1 latest skips confirmations and returns most recent complete plan',async t=>{
+ const p=await project(t),calls=[],{sessionController,agents}=fakeHost(calls);
+ const c=createStageSessionController({sessionController,agents,attemptOp:stageAttemptOp,workspaceRegistry:{list:()=>[{id:'workspace-1',path:p,attachSession:async()=>{}}]}});
+ const w=randomUUID();await c.start(args(p,w));
+ sessionController.events=async()=>({hasMore:false,records:[{event:{type:'assistant/message',seq:2,data:{message:{content:[{type:'text',text:'已核对方案，无需修改。'}]}}}},{event:{type:'assistant/message',seq:1,data:{message:{content:[{type:'text',text:'# 实施方案\n\n## 目标\n内容\n\n## 验收\n内容'}]}}}}]});
+ const r=await c.latest({workflowId:w,stage:0,cwd:p});assert.equal(r.seq,1);assert.match(r.text,/实施方案/);
+});
 test('latest returns empty text when the session has no assistant reply',async t=>{
   const p=await project(t),calls=[],{sessionController,agents}=fakeHost(calls);
   const c=createStageSessionController({sessionController,agents,attemptOp:stageAttemptOp,workspaceRegistry:{list:()=>[{id:'workspace-1',path:p,attachSession:async()=>{}}]}});

@@ -288,7 +288,13 @@ export function createStageSessionController({ sessionController, agents, attemp
         const page = await sessionController.events({ address: { kind: 'session', sessionId }, maxMessages: 200, ...(beforeSeq !== undefined ? { beforeSeq } : {}) }, signal);
         const evs = (page.records ?? []).map(r => r.event).filter(Boolean);
         const assistants = evs.filter(e => e.type === 'assistant/message').sort((a, b) => b.seq - a.seq);
-        for (const e of assistants) { const text = textOf(e.data?.message?.content); if (text.trim()) return { sessionId, text, seq: e.seq }; }
+        for (const e of assistants) {
+          const text = textOf(e.data?.message?.content);
+          // A stage-1 artifact must be a full Markdown plan, not a later short
+          // confirmation or link. Preserve the previous artifact otherwise.
+          const plan = /^\s*#\s+[^\n]*(?:方案|计划)[^\n]*$/m.test(text) && (text.match(/^\s*##\s+\S/gm) ?? []).length >= 2;
+          if (text.trim() && (stage !== 0 || plan)) return { sessionId, text, seq: e.seq };
+        }
         if (page.hasMore !== true || !evs.length) break;
         beforeSeq = Math.min(...evs.map(e => e.seq));
       }
