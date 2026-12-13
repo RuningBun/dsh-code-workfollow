@@ -7,30 +7,19 @@
 // Why two layers: ui-renderer standardKit hands SessionProvider/renderSlot to
 // an entry ONLY when its registration declares a non-root child slot, so the
 // workbench main registration declares 'workbench.stage.conversation'.
-// SAFE retain: retain() synchronously publishes retention into the session
-// list store (retainScope -> publishRetention -> list.set), so it must never
-// run inside a list.subscribe callback (the prior GUI freeze cause).
+// Retain in an effect rather than a store subscription, avoiding synchronous
+// re-entry when retention publishes a Client snapshot.
 // Error/placeholder states are text-only; the session stays reachable from the
 // DSH sidebar (no in-workbench jump button by design).
-const EMPTY_SESSION_LIST={byId:{}};
 function EmbeddedStageConversation({ctx,sessionId,SessionProvider,renderSlot}){
  const sessions=ctx.get('sessions');
- // Subscribe to the session list so a session that syncs in slightly after
- // prepare still triggers a re-render (otherwise it sticks at "正在同步").
- const subscribe=React.useCallback(cb=>sessions?sessions.list.subscribe(cb):()=>{},[sessions]);
- const getSnap=React.useCallback(()=>sessions?sessions.list.getSnapshot():EMPTY_SESSION_LIST,[sessions]);
- const list=React.useSyncExternalStore(subscribe,getSnap);
- const summary=sessionId?list.byId[sessionId]:undefined;
- // A freshly prepared stage session is blank (constraints injected, no user turn
- // yet). It must still embed so the composer is reachable. Ready = present in list.
- const ready=!!summary;
  // Cache retained references per session: switching back to a visited stage reuses
  // the live connection instantly instead of re-retaining (the "正在连接" flash that
  // looked like re-creation). All are released together when the view unmounts.
  const cache=React.useRef(new Map());
  const [,force]=React.useState(0);
  React.useEffect(()=>{
-  if(!sessionId||!ready||!sessions)return;
+  if(!sessionId||!sessions)return;
   if(cache.current.has(sessionId))return;
   let alive=true;const controller=new AbortController();
   const entry={ref:null,ready:false,error:'',controller};
@@ -41,11 +30,11 @@ function EmbeddedStageConversation({ctx,sessionId,SessionProvider,renderSlot}){
    Promise.resolve(ref.ready).then(()=>{if(alive){entry.ready=true;force(v=>v+1)}}).catch(e=>{if(alive){entry.error=e?.message||'会话连接失败';force(v=>v+1)}});
   }catch(e){if(alive){entry.error=e?.message||'会话尚未就绪';force(v=>v+1)}}
   return()=>{alive=false};
- },[sessionId,ready,sessions]);
+ },[sessionId,sessions]);
  React.useEffect(()=>{const c=cache.current;return()=>{for(const e of c.values()){e.controller.abort();e.ref?.release()}c.clear()}},[]);
  const entry=sessionId?cache.current.get(sessionId):undefined;
  if(!sessions)return h('div',{role:'alert'},'当前 DSH 未提供会话服务，无法嵌入；会话仍可从 DSH 侧栏打开。');
- if(!ready)return h('div',{role:'status'},'阶段会话尚未开始或正在同步…');
+ if(!sessionId)return h('div',{role:'status'},'阶段会话尚未开始。');
  if(entry?.error)return h('div',{role:'alert'},'无法嵌入该阶段会话：'+entry.error+'。会话仍可从 DSH 侧栏打开。');
  const reference=entry?.ready?entry.ref:null;
  if(!reference||reference.sessionId!==sessionId)return h('div',{role:'status'},'正在连接阶段会话…');

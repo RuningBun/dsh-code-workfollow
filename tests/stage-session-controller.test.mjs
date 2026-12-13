@@ -11,7 +11,7 @@ async function project(t){
   const base=await fs.realpath(os.tmpdir()),p=await fs.mkdtemp(path.join(base,'sess-test-'));
   t.after(async()=>{await fs.rm(p,{recursive:true,force:true})});
   await fs.mkdir(path.join(p,'.dsh','work-follow'),{recursive:true});
-  await fs.writeFile(path.join(p,'.dsh','work-follow','workfollow.json'),'{"version":2}');
+  await fs.writeFile(path.join(p,'.dsh','work-follow','workfollow.json'),'{"version":3}');
   return p;
 }
 function fakeHost(calls){

@@ -64,18 +64,29 @@ function useConfirm(){
 }
 
 function WorkflowHome({ctx,project,onOpen}){
- const [items,setItems]=React.useState([]),[name,setName]=React.useState(''),[busy,setBusy]=React.useState(true),[error,setError]=React.useState(''),[legacy,setLegacy]=React.useState(null);const lock=React.useRef(false),alive=React.useRef(true);
+ const [items,setItems]=React.useState([]),[name,setName]=React.useState(''),[busy,setBusy]=React.useState(true),[error,setError]=React.useState(''),[flows,setFlows]=React.useState([]),[stages,setStages]=React.useState([]),[selection,setSelection]=React.useState(null),[selectedStages,setSelectedStages]=React.useState([]);
+ const lock=React.useRef(false),alive=React.useRef(true),loadGeneration=React.useRef(0);
  const [confirm,confirmDialog]=useConfirm();
  const v=n=>'var(--dsw-alias-'+n+')',edge='1px solid '+v('border-l1'),field={font:'inherit',color:v('label-primary'),background:v('bg-layer-1'),border:edge,borderRadius:8,padding:'8px 12px'};
- async function load(){setBusy(true);try{const list=await projectAPI(ctx,'history/list',project.dir,{});if(alive.current){setItems(list.items);if(list.errors?.length)setError('部分工作流无法读取，原文件未修改：'+list.errors.map(x=>x.id+'（'+x.message+'）').join('；'))}}catch(e){if(alive.current)setError(e.message)}finally{if(alive.current)setBusy(false)}}
- React.useEffect(()=>{alive.current=true;try{const raw=localStorage.getItem('dev-workbench.project.v3:'+project.dir);if(raw){const parsed=JSON.parse(raw);validateWorkflowState(parsed);setLegacy(parsed)}}catch{setError('旧版浏览器进度无法读取；未覆盖任何数据。')};load();return()=>{alive.current=false}},[project.dir]);
- async function run(fn){if(lock.current)return;lock.current=true;setBusy(true);setError('');try{await fn()}catch(e){if(alive.current)setError(e.message)}finally{lock.current=false;if(alive.current)setBusy(false)}}
- const blank=()=>({stage:0,status:['ready','locked','locked','locked'],name:'',source:'',answers:['',''],q:0,docs:[null,null,null,null],checked:false,desc:'',returnNote:'',file:0});
+ // 重新读取模板、可用阶段和已有工作流，不改动项目数据。
+ async function load(){const generation=++loadGeneration.current;setBusy(true);try{const [listResult,flowResult,stageResult]=await Promise.allSettled([projectAPI(ctx,'history/list',project.dir,{}),projectAPI(ctx,'flow/list',project.dir,{}),projectAPI(ctx,'stage/list',project.dir,{})]);if(alive.current&&generation===loadGeneration.current){const failed=[listResult,flowResult,stageResult].filter(result=>result.status==='rejected').map((result,index)=>({id:'读取失败'+(index+1),message:result.reason?.message??'请求失败'}));const list=listResult.status==='fulfilled'?listResult.value:{items:[],errors:[]},available=flowResult.status==='fulfilled'?flowResult.value:{items:[],errors:[]},stageList=stageResult.status==='fulfilled'?stageResult.value:{items:[],errors:[]};setItems(list.items);setFlows(available.items);setStages(stageList.items);const issues=[...failed,...(list.errors??[]),...(available.errors??[]),...(stageList.errors??[])];setError(issues.length?'部分工作流或配置无法读取，原文件未修改：'+issues.map(x=>x.id+'（'+x.message+'）').join('；'):'')}}catch(e){if(alive.current&&generation===loadGeneration.current)setError(e.message)}finally{if(alive.current&&generation===loadGeneration.current)setBusy(false)}}
+ React.useEffect(()=>{alive.current=true;load();return()=>{alive.current=false;loadGeneration.current++}},[ctx,project.dir]);
+ React.useEffect(()=>{setSelection(current=>current?.id==='custom'?current:flows.find(flow=>flow.id===current?.id)??flows[0]??null)},[flows]);
+ // 串行执行创建、打开和删除操作。
+ async function run(fn){if(lock.current)return;lock.current=true;loadGeneration.current++;setBusy(true);setError('');try{await fn()}catch(e){if(alive.current)setError(e.message)}finally{lock.current=false;if(alive.current)setBusy(false)}}
  const btn=(text,onClick,disabled=false)=>h('button',{type:'button',style:field,disabled:busy||disabled,onClick},text);
- return h('section',{style:{padding:'clamp(16px,3vw,36px)',display:'grid',gap:14,maxWidth:1000,margin:'0 auto',color:v('label-primary'),flexShrink:0}},h('h1',{},'工作流列表'),h('p',{},'每个工作流独立保存一份当前进度；调整旧工作流不会自动修改其他工作流。'),error?h('div',{role:'alert',style:{color:v('state-error-primary')}},error):null,confirmDialog,
- h('form',{onSubmit:e=>{e.preventDefault();run(async()=>{const r=await projectAPI(ctx,'history/create',project.dir,{name,state:blank()});(window.dispatchEvent(new Event('workbench-workflows-changed')),onOpen(r))})},style:{display:'flex',gap:8,flexWrap:'wrap'}},h('input',{style:{...field,flex:'1 1 260px'},required:true,value:name,disabled:busy,placeholder:'新工作流名称',onChange:e=>setName(e.target.value)}),h('button',{type:'submit',style:field,disabled:busy||!name.trim()},'新建工作流')),
- legacy?h('div',{style:{border:edge,padding:14,borderRadius:10}},h('strong',{},'发现旧版浏览器进度'),h('p',{},'可以复制成一个独立工作流；旧进度不会删除；再次点击会产生独立副本，请勿重复导入。若旧版任务仍在运行，请先等待结束。'),btn('导入旧进度',async()=>{const ok=await confirm({title:'导入旧进度',message:'将复制旧进度为新的独立工作流；再次导入会产生副本。继续吗？',confirmLabel:'导入'});if(!ok)return;run(async()=>{const pending=localStorage.getItem('dev-workbench.project.v3:'+project.dir+':active-task-v1');if(pending)throw Error('旧版任务状态尚未确认，请先回到旧版本处理。');const active=await projectAPI(ctx,'active',project.dir,{});if(active.state!=='none')throw Error('该项目仍有运行中的任务，请先停止或等待完成。');const r=await projectAPI(ctx,'history/create',project.dir,{name:legacy.name||'导入的工作流',state:legacy});(window.dispatchEvent(new Event('workbench-workflows-changed')),onOpen(r))})})):null,
- h('div',{style:{display:'grid',gap:10}},busy?h('div',{role:'status'},'正在读取工作流…'):items.length===0?h('p',{},'暂无工作流，请输入名称新建。'):items.map(w=>h('article',{key:w.id,style:{border:edge,borderRadius:10,padding:14,display:'flex',gap:12,alignItems:'center',flexWrap:'wrap'}},h('div',{style:{flex:'1 1 260px',minWidth:0}},h('strong',{},w.name),h('div',{style:{color:v('label-secondary'),fontSize:12}},'阶段：'+(['方案分析','代码实现','代码验收','代码提交'][w.stage]??'未知')+' · 状态：'+({'ready':'可执行','review':'待审阅','approved':'已批准','locked':'未解锁'}[w.status]??'未知')+' · 保存：'+new Date(w.updatedAt).toLocaleString())),btn('打开',()=>run(async()=>{const r=await projectAPI(ctx,'history/load',project.dir,{id:w.id});validateWorkflowState(r.state);(window.dispatchEvent(new Event('workbench-workflows-changed')),onOpen(r))})),btn('删除',async()=>{const ok=await confirm({title:'删除工作流',message:'确定删除工作流“'+w.name+'”？\n\n此操作不可撤销。正在运行的会话会先被停止，然后删除该工作流创建的全部 DSH 会话；已归档的文档不受影响。',confirmLabel:'删除'});if(!ok)return;run(async()=>{const r=await projectAPI(ctx,'history/delete',project.dir,{id:w.id,revision:w.revision});try{const k='dev-workbench.last-workflow.v1:'+project.dir;if(localStorage.getItem(k)===w.id)localStorage.removeItem(k)}catch{}setItems(items=>items.filter(item=>item.id!==w.id));window.dispatchEvent(new Event('workbench-workflows-changed'));const warnings=[];if(r?.sessionArchiveFailed?.length)warnings.push('有 '+r.sessionArchiveFailed.length+' 个会话未能归档');if(r?.attemptCleanupFailed?.length)warnings.push('有 '+r.attemptCleanupFailed.length+' 条阶段绑定未能清理');if(warnings.length)setError('工作流已删除，但'+warnings.join('，')+'。请检查后手动处理。')})})))));
+ const notice=error?h('div',{role:'alert',style:{color:v('state-error-primary')}},error,btn('重新读取',load)):null;
+ const shell={padding:'clamp(16px,3vw,36px)',display:'grid',gap:14,maxWidth:1000,margin:'0 auto',color:v('label-primary'),flexShrink:0};
+ const createForm=h('section',{style:{border:edge,borderRadius:10,padding:16,display:'grid',gap:10}},h('h2',null,'创建工作流'),h('p',null,'输入名称，选择模板或自定义阶段，然后直接创建。'),
+ h('form',{onSubmit:e=>{e.preventDefault();if(!selection||(selection.id==='custom'&&!selectedStages.length))return;run(async()=>{const r=await projectAPI(ctx,'history/create-configured',project.dir,{name,flowId:selection.id,...(selection.id==='custom'?{stageIds:selectedStages}:{})});window.dispatchEvent(new Event('workbench-workflows-changed'));onOpen(r)})},style:{display:'grid',gap:14}},
+ h('label',{style:{display:'grid',gap:6}},'工作流名称',h('input',{style:field,required:true,value:name,disabled:busy,placeholder:'输入工作流名称',onChange:e=>setName(e.target.value)})),
+ h('fieldset',{style:{border:edge,borderRadius:10,padding:12,display:'grid',gap:10}},h('legend',null,'工作流模板'),busy?h('div',{role:'status'},'正在读取模板和阶段…'):null,!busy&&!flows.length?h('p',null,'暂无可用模板。'):null,
+ ...flows.map(flow=>h('label',{key:flow.id,style:{display:'grid',gridTemplateColumns:'auto 1fr',gap:8,alignItems:'start'}},h('input',{type:'radio',name:'flow-template',checked:selection?.id===flow.id,disabled:busy,onChange:()=>setSelection(flow)}),h('span',null,h('strong',null,flow.name),h('small',{style:{display:'block',color:v('label-secondary')}},flow.stages.map(stage=>stage.name).join(' → '))))),
+ h('label',{style:{display:'flex',gap:8}},h('input',{type:'radio',name:'flow-template',checked:selection?.id==='custom',disabled:busy||!stages.length,onChange:()=>setSelection({id:'custom',name:'自定义工作流'})}),'自定义工作流'),!busy&&!stages.length?h('p',null,'暂无可用阶段。'):null),
+ selection?.id==='custom'?h('section',{style:{border:edge,borderRadius:10,padding:12}},h('h2',null,'自定义阶段'),h('p',null,'按顺序添加已有阶段；每个阶段只能使用一次。'),h('div',{style:{display:'flex',gap:8,flexWrap:'wrap'}},...stages.map(stage=>btn('添加 '+stage.name,()=>setSelectedStages(current=>[...current,stage.id]),selectedStages.includes(stage.id)))),selectedStages.length?h('ol',null,...selectedStages.map((id,index)=>h('li',{key:id},stages.find(s=>s.id===id)?.name??id,' ',btn('上移',()=>setSelectedStages(current=>{const next=[...current];[next[index-1],next[index]]=[next[index],next[index-1]];return next}),index===0),' ',btn('下移',()=>setSelectedStages(current=>{const next=[...current];[next[index],next[index+1]]=[next[index+1],next[index]];return next}),index===selectedStages.length-1),' ',btn('移除',()=>setSelectedStages(current=>current.filter(x=>x!==id)))))):h('p',null,'请至少添加一个阶段。')):null,
+ selection?h('p',null,'阶段顺序：'+(selection.id==='custom'?(selectedStages.length?selectedStages.map(id=>stages.find(stage=>stage.id===id)?.name??id).join(' → '):'尚未添加阶段'):selection.stages.map(stage=>stage.name).join(' → '))):h('p',null,'请选择工作流模板或自定义工作流。'),
+ h('button',{type:'submit',style:{...field,justifySelf:'start'},disabled:busy||!name.trim()||!selection||(selection.id==='custom'&&!selectedStages.length)},'创建工作流')));
+ return h('section',{style:shell},h('h1',null,'工作流列表'),h('p',null,'打开已有工作流，或创建一个新工作流。'),notice,confirmDialog,createForm,h('div',{style:{display:'grid',gap:10}},busy?h('div',{role:'status'},'正在读取工作流…'):items.length===0?h('p',null,'暂无工作流，可使用上方表单创建。'):items.map(w=>h('article',{key:w.id,style:{border:edge,borderRadius:10,padding:14,display:'flex',gap:12,alignItems:'center',flexWrap:'wrap'}},h('div',{style:{flex:'1 1 260px',minWidth:0}},h('strong',null,w.name),h('div',{style:{color:v('label-secondary'),fontSize:12}},'阶段：'+(w.stageName??'未知')+' · 状态：'+({'ready':'可执行','running':'运行中','review':'待审阅','approved':'已批准','failed':'失败'}[w.status]??'未知')+' · 保存：'+new Date(w.updatedAt).toLocaleString())),btn('打开',()=>run(async()=>{const r=await projectAPI(ctx,'history/load',project.dir,{id:w.id});if(r.version!==2)throw Error('工作流版本不受支持。');onOpen(r)})),btn('删除',async()=>{const ok=await confirm({title:'删除工作流',message:'确定删除工作流“'+w.name+'”？此操作不可撤销。工作台会尝试停止并归档绑定的会话，已归档文档不受影响。',confirmLabel:'删除'});if(!ok)return;run(async()=>{const r=await projectAPI(ctx,'history/delete',project.dir,{id:w.id,revision:w.revision});try{const k='dev-workbench.last-workflow.v1:'+project.dir;if(localStorage.getItem(k)===w.id)localStorage.removeItem(k)}catch{}setItems(current=>current.filter(item=>item.id!==w.id));window.dispatchEvent(new Event('workbench-workflows-changed'));if(r?.attemptCleanupFailed?.length)setError('工作流已删除，但部分阶段绑定未能清理。')})})))));
 }
 
 // Floating tree toggled ONLY by the workbench entry; it never auto-closes on
@@ -86,7 +97,7 @@ function WorkbenchEntry({wide,ctx,panel,Icon,control,t,navigate,useWorkspaces}){
  const items=data?.items??[];
  async function load(w){
   setRows(r=>({...r,[w.path]:{loading:true}}));
-  try{const info=await projectAPI(ctx,'inspect',w.path);if(!info.initialized){setRows(r=>({...r,[w.path]:{uninitialized:true}}));return}const list=await projectAPI(ctx,'history/list',info.dir,{});setRows(r=>({...r,[w.path]:{items:list.items??[],errors:list.errors??[]}}))}
+  try{const info=await projectAPI(ctx,'project/inspect-configured',w.path);if(!info.initialized){setRows(r=>({...r,[w.path]:{uninitialized:true}}));return}const list=await projectAPI(ctx,'history/list',info.dir,{});setRows(r=>({...r,[w.path]:{items:list.items??[],errors:list.errors??[]}}))}
   catch(e){setRows(r=>({...r,[w.path]:{error:e.message||'读取失败'}}))}
  }
  // On workflow create/delete, reload the expanded workspace in place so a deleted
@@ -132,25 +143,13 @@ function ProjectPanel({ctx,ws,allowPick,allowRegister,allowOpenPath,renderFactor
   if(navigationTarget())return;
   const dir=loadLast();if(!dir)return;
   const generation=++restoreGeneration.current;setRestoring(true);setOpening(true);status('正在恢复上次打开的项目…');
-  projectAPI(ctx,'open',dir).then(snapshot=>{if(restoreGeneration.current!==generation)return;if(!snapshot?.dir||!snapshot.stages||!Array.isArray(snapshot.rules)||snapshot.initialized!==true)throw Error('项目配置不可用');setPath(snapshot.dir);select(snapshot);status('')}).catch(e=>{if(restoreGeneration.current!==generation)return;status('');fail('无法恢复上次项目（'+dir+'），请重新选择：'+(e.message||'项目不可用'))}).finally(()=>{if(restoreGeneration.current===generation){setOpening(false);setRestoring(false)}});
+  projectAPI(ctx,'project/inspect-configured',dir).then(snapshot=>{if(restoreGeneration.current!==generation)return;if(!snapshot?.dir||snapshot.version!==3||snapshot.initialized!==true)throw Error('项目配置不可用');setPath(snapshot.dir);select(snapshot);status('')}).catch(e=>{if(restoreGeneration.current!==generation)return;status('');fail('无法恢复上次项目（'+dir+'），请重新选择：'+(e.message||'项目不可用'))}).finally(()=>{if(restoreGeneration.current===generation){setOpening(false);setRestoring(false)}});
   return()=>{restoreGeneration.current++};
  },[ctx]);
  const lastWorkflowKey=dir=>'dev-workbench.last-workflow.v1:'+dir;
- const workflowRestoreAttempted=React.useRef(null),workflowPickSeq=React.useRef(0);
- function openWorkflow(r){workflowPickSeq.current++;try{if(project)localStorage.setItem(lastWorkflowKey(project.dir),r.id)}catch{} setWorkflow(r)}
- React.useEffect(()=>{
-  const dir=project?.dir;
-  if(nav)return;
-  if(!dir){workflowRestoreAttempted.current=null;return}
-  if(workflowRestoreAttempted.current===dir)return;
-  workflowRestoreAttempted.current=dir;
-  let id=null;try{id=localStorage.getItem(lastWorkflowKey(dir))}catch{}
-  if(!id)return;
-  let alive=true;const seq=workflowPickSeq.current;
-  (async()=>{try{const r=await projectAPI(ctx,'history/load',dir,{id});validateWorkflowState(r.state);if(alive&&workflowPickSeq.current===seq)setWorkflow(r)}catch(e){try{localStorage.removeItem(lastWorkflowKey(dir))}catch{}}})();
-  return()=>{alive=false};
- },[project?.dir,ctx]);
- React.useEffect(()=>{if(!nav)return;let alive=true;const generation=++restoreGeneration.current;setOpening(true);fail('');status('正在打开工作区…');(async()=>{try{await flushWorkflowRef.current?.()}catch{}try{const snapshot=await projectAPI(ctx,'inspect',nav.dir);if(!alive||generation!==restoreGeneration.current)return;setWorkflow(null);setDraft(null);setPath(snapshot.dir);if(!snapshot.initialized){setDraft(snapshot);select(null);return}let record=null;if(nav.id){record=await projectAPI(ctx,'history/load',snapshot.dir,{id:nav.id});validateWorkflowState(record.state)}if(!alive||generation!==restoreGeneration.current)return;commitProject(snapshot);workflowRestoreAttempted.current=snapshot.dir;if(record){try{localStorage.setItem(lastWorkflowKey(snapshot.dir),record.id)}catch{}setWorkflow(record)}}catch(e){if(alive)fail('打开失败：'+(e.message||'未知错误'))}finally{if(alive){setOpening(false);status('');consumeNavigation();setNav(null)}}})();return()=>{alive=false}},[nav,ctx]);
+ // 只有用户显式选择工作流时才进入详情，打开项目始终先显示列表。
+ function openWorkflow(r){try{if(project)localStorage.setItem(lastWorkflowKey(project.dir),r.id)}catch{} setWorkflow(r)}
+  React.useEffect(()=>{if(!nav)return;let alive=true;const generation=++restoreGeneration.current;setOpening(true);fail('');status('正在打开工作区…');(async()=>{try{await flushWorkflowRef.current?.();const snapshot=await projectAPI(ctx,'project/inspect-configured',nav.dir);if(!alive||generation!==restoreGeneration.current)return;setWorkflow(null);setDraft(null);setPath(snapshot.dir);if(!snapshot.initialized){setDraft(snapshot);select(null);return}let record=null;if(nav.id){record=await projectAPI(ctx,'history/load',snapshot.dir,{id:nav.id});if(record.version!==2)throw Error('工作流版本不受支持。')}if(!alive||generation!==restoreGeneration.current)return;commitProject(snapshot);if(record){try{localStorage.setItem(lastWorkflowKey(snapshot.dir),record.id)}catch{}setWorkflow(record)}}catch(e){if(alive)fail('打开失败：'+(e.message||'未知错误'))}finally{if(alive){setOpening(false);status('');consumeNavigation();setNav(null)}}})();return()=>{alive=false}},[nav,ctx]);
  function commitProject(snapshot){if(!saveLast(snapshot.dir))setRememberWarning('项目已打开，但浏览器无法保存上次项目，下次需要重新选择。');else setRememberWarning('');select(snapshot)}
  async function task(label,fn){if(gate.current)return;gate.current=true;setOpening(true);fail('');status(label);try{await fn()}catch(e){status('');fail(e.message||String(e))}finally{gate.current=false;setOpening(false)}}
  async function remember(snapshot){
@@ -164,19 +163,22 @@ function ProjectPanel({ctx,ws,allowPick,allowRegister,allowOpenPath,renderFactor
   const p=source==='picker'?(picker?await picker.pick():await ctx.uiWorkspace.pickDirectory()):value.trim();
   if(!p){status('未选择目录。');return}
   setPath(p);status('正在检查：'+p);
-  const snapshot=await projectAPI(ctx,'inspect',p);
-  if(!snapshot?.dir||!snapshot.stages||!Array.isArray(snapshot.rules)||typeof snapshot.initialized!=='boolean')throw Error('宿主没有返回有效的项目配置。');
-  setPath(snapshot.dir);status('');if(snapshot.initialized){commitProject(snapshot);if(source!=='workspace')void remember(snapshot)}else setDraft(snapshot);
+   let snapshot=await projectAPI(ctx,'project/inspect-configured',p);
+  if(!snapshot?.dir||snapshot.version!==3||typeof snapshot.initialized!=='boolean')throw Error('宿主没有返回有效的项目配置。');
+   if(!snapshot.initialized)snapshot=await projectAPI(ctx,'project/initialize-configured',snapshot.dir,{});
+   if(snapshot?.initialized!==true||snapshot.version!==3)throw Error('未收到项目初始化成功的确认。');
+   setPath(snapshot.dir);status('');commitProject(snapshot);if(source!=='workspace')void remember(snapshot);
  })}
  React.useEffect(()=>{nativeSeq.current++;nativeGate.current=false;setNativeOpening(false);setNativeMessage('');return()=>{nativeSeq.current++}},[project?.dir]);
- async function openProjectDirectory(){
+  // 使用当前 DSH 的桌面文件接口打开项目目录。
+  async function openProjectDirectory(){
   if(!project||nativeGate.current||!allowOpenPath)return;const seq=nativeSeq.current;nativeGate.current=true;setNativeOpening(true);setNativeMessage('');
-  try{const available=await ctx.remote.session.canOpenWorkspacePath();if(!available.ok)throw Error(available.error?.message||'无法检查桌面打开能力');if(!available.value)throw Error('当前环境不支持在桌面打开目录');if(nativeSeq.current!==seq)return;const result=await ctx.remote.session.openWorkspacePath({path:project.dir});if(!result.ok)throw Error(result.error?.message||'系统未能打开目录');if(nativeSeq.current===seq)setNativeMessage('已请求系统打开项目目录。')}
+   try{const available=await ctx.remote.desktopFiles.canOpen();if(!available.ok)throw Error(available.error?.message||'无法检查桌面打开能力');if(!available.value)throw Error('当前环境不支持在桌面打开目录');if(nativeSeq.current!==seq)return;const result=await ctx.remote.desktopFiles.open({path:project.dir});if(!result.ok)throw Error(result.error?.message||'系统未能打开目录');if(nativeSeq.current===seq)setNativeMessage('已请求系统打开项目目录。')}
   catch(e){if(nativeSeq.current===seq)setNativeMessage('打开项目失败：'+(e.message||'无法连接宿主'))}
   finally{if(nativeSeq.current===seq){nativeGate.current=false;setNativeOpening(false)}}
  }
  function save(e){e.preventDefault();task('正在保存项目配置…',async()=>{
-  const snapshot=await projectAPI(ctx,'initialize',draft.dir,{stages:draft.stages,rules:draft.rules});
+  const snapshot=await projectAPI(ctx,'project/initialize-configured',draft.dir,{});
   if(snapshot?.initialized!==true)throw Error('未收到配置保存成功的确认，请重新打开该目录。');
   setDraft(null);commitProject(snapshot);status('');void remember(snapshot);
  })}
@@ -190,19 +192,13 @@ function ProjectPanel({ctx,ws,allowPick,allowRegister,allowOpenPath,renderFactor
  const btn=(label,opts={})=>h('button',{type:'button',...opts,disabled:opening||opts.disabled,style:{...field,width:'auto',justifySelf:'start',background:opts.type==='submit'?v('bg-layer-2'):v('bg-layer-1'),cursor:opening||opts.disabled?'default':'pointer'}},label);
  const notice=h(React.Fragment,null,message?h('div',{role:'status',style:{overflowWrap:'anywhere'}},message):null,error?h('div',{role:'alert',style:{color:v('state-error-primary'),overflowWrap:'anywhere'}},error):null);
  // Definite height (not min-height) so the embed split's flex:1 chain resolves against the viewport; OFF views set flexShrink:0 and overflow into the Page scroll container instead of being compressed.
- if(project)return h('div',{style:{display:'flex',flexDirection:'column',height:'100%'}},h('header',{style:{flex:'none',padding:'12px clamp(14px,3vw,42px)',borderBottom:edge,color:fg,display:'grid',gap:4}},h('div',{style:{display:'flex',gap:10,alignItems:'center',flexWrap:'wrap',minWidth:0}},h('span',{ref:heading,tabIndex:-1,style:{fontWeight:600,flexShrink:0}},'【当前项目】'),h('span',{style:{overflowWrap:'anywhere',userSelect:'text'}},project.dir),h('button',{type:'button',disabled:nativeOpening||!allowOpenPath,title:allowOpenPath?'在系统文件管理器中打开项目目录':'当前账户没有打开目录的权限',style:{...field,width:'auto',cursor:nativeOpening||!allowOpenPath?'default':'pointer'},onClick:openProjectDirectory},nativeOpening?'正在打开…':'打开项目'),h('button',{type:'button',title:'返回项目选择页',style:{...field,width:'auto',justifySelf:'start',cursor:'pointer'},onClick:async()=>{try{if(flushWorkflowRef.current)await flushWorkflowRef.current()}catch(e){setNativeMessage('保存未完成，无法返回：'+(e.message||'未知错误'));return}restoreGeneration.current++;nativeSeq.current++;setWorkflow(null);select(null);setHistoryWarning('');setRememberWarning('');fail('');status('')}},'返回项目选择页'),workflow?h('button',{type:'button',className:'wb-btn',onClick:()=>leaveWorkflowRef.current?.(),style:{...field,width:'auto',cursor:'pointer'}},'返回工作流列表'):null),nativeMessage?h('div',{role:'status',style:{color:muted,overflowWrap:'anywhere'}},nativeMessage):null,historyWarning?h('div',{role:'alert',style:{color:v('state-warn-primary'),overflowWrap:'anywhere'}},historyWarning):null,rememberWarning?h('div',{role:'alert',style:{color:v('state-warn-primary'),overflowWrap:'anywhere'}},rememberWarning):null),workflow?h(Workbench,{key:workflow.id,ctx,project,onProject:select,catalog,workflow,renderFactorySlot,SessionProvider,renderSlot,onCloseWorkflow:()=>setWorkflow(null),leaveRef:leaveWorkflowRef,flushRef:flushWorkflowRef}):h(WorkflowHome,{ctx,project,onOpen:openWorkflow}),confirmDialog);
+ if(project)return h('div',{style:{display:'flex',flexDirection:'column',height:'100%'}},h('header',{style:{flex:'none',padding:'12px clamp(14px,3vw,42px)',borderBottom:edge,color:fg,display:'grid',gap:4}},h('div',{style:{display:'flex',gap:10,alignItems:'center',flexWrap:'wrap',minWidth:0}},h('span',{ref:heading,tabIndex:-1,style:{fontWeight:600,flexShrink:0}},'【当前项目】'),h('span',{style:{overflowWrap:'anywhere',userSelect:'text'}},project.dir),h('button',{type:'button',disabled:nativeOpening||!allowOpenPath,title:allowOpenPath?'在系统文件管理器中打开项目目录':'当前账户没有打开目录的权限',style:{...field,width:'auto',cursor:nativeOpening||!allowOpenPath?'default':'pointer'},onClick:openProjectDirectory},nativeOpening?'正在打开…':'打开项目'),h('button',{type:'button',title:'返回项目选择页',style:{...field,width:'auto',justifySelf:'start',cursor:'pointer'},onClick:async()=>{try{if(flushWorkflowRef.current)await flushWorkflowRef.current()}catch(e){setNativeMessage('保存未完成，无法返回：'+(e.message||'未知错误'));return}restoreGeneration.current++;nativeSeq.current++;setWorkflow(null);select(null);setHistoryWarning('');setRememberWarning('');fail('');status('')}},'返回项目选择页'),workflow?h('button',{type:'button',className:'wb-btn',onClick:()=>leaveWorkflowRef.current?.(),style:{...field,width:'auto',cursor:'pointer'}},'返回工作流列表'):null),nativeMessage?h('div',{role:'status',style:{color:muted,overflowWrap:'anywhere'}},nativeMessage):null,historyWarning?h('div',{role:'alert',style:{color:v('state-warn-primary'),overflowWrap:'anywhere'}},historyWarning):null,rememberWarning?h('div',{role:'alert',style:{color:v('state-warn-primary'),overflowWrap:'anywhere'}},rememberWarning):null),workflow?h(workflow.version===2?DynamicWorkbench:Workbench,{key:workflow.id,ctx,project,onProject:select,catalog,workflow,renderFactorySlot,SessionProvider,renderSlot,onCloseWorkflow:()=>setWorkflow(null),leaveRef:leaveWorkflowRef,flushRef:flushWorkflowRef}):h(WorkflowHome,{ctx,project,onOpen:openWorkflow}),confirmDialog);
  if(!draft)return h('section',{style:shell,'aria-busy':opening},h('h1',{ref:heading,tabIndex:-1,style:headingStyle},'打开研发工作台'),hint('打开已有项目，或选择一个目录开始首次配置。成功打开后，目录将加入 DSH 历史工作区。'),notice,restoring?h('button',{type:'button',style:{...field,width:'auto',justifySelf:'start'},onClick:()=>{restoreGeneration.current++;setOpening(false);setRestoring(false);status('已取消恢复，请选择项目。')}},'取消恢复，选择其他项目'):null,
   h('div',{style:{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(min(100%,240px),1fr))',gap:12}},
    h('section',{style:card},h('h2',{style:{...headingStyle,fontSize:17}},'打开历史工作区'),hint('从 DSH 已登记的工作区中选择。'),label('工作区',h('select',{value:workspace,disabled:opening||!ws.items.length,style:field,onChange:e=>setWorkspace(e.target.value)},h('option',{value:''},ws.items.length?'请选择工作区':ws.state==='error'?'工作区列表加载失败':ws.phase==='ready'?'暂无历史工作区':'正在加载工作区…'),...ws.items.map(w=>h('option',{key:w.workspaceId,value:w.path},w.title+' — '+w.path)))),btn('打开工作区',{disabled:!workspace||!ws.items.some(w=>w.path===workspace),onClick:()=>open('workspace',workspace)})),
    h('section',{style:card},h('h2',{style:{...headingStyle,fontSize:17}},'选择目录'),hint(allowPick?'从文件夹选择器中浏览本地目录。':'当前环境不可使用文件夹选择器，请改用打开路径。'),btn('选择目录…',{disabled:!allowPick,onClick:()=>open('picker')})),
    h('form',{style:card,onSubmit:e=>{e.preventDefault();if(path.trim())open('path',path)}},h('h2',{style:{...headingStyle,fontSize:17}},'打开路径'),hint('输入项目目录的绝对路径。'),label('项目绝对路径',h('input',{value:path,disabled:opening,style:field,onChange:e=>setPath(e.target.value),placeholder:'例如 D:\\Workspace\\my-project'})),btn('打开路径',{type:'submit',disabled:!path.trim()}))));
- const names=['方案分析','代码实现','代码验收','代码提交'];
- const change=(key,field,value)=>setDraft(old=>({...old,stages:{...old.stages,[key]:{...old.stages[key],[field]:value}}}));
- return h('form',{style:shell,onSubmit:save,'aria-busy':opening},h('div',{style:{display:'flex',alignItems:'center',gap:12,flexWrap:'wrap'}},h('h1',{ref:heading,tabIndex:-1,style:{...headingStyle,flex:'1 1 260px'}},'首次配置研发工作台'),btn('放弃配置并返回',{onClick:()=>{setDraft(null);fail('');status('')}})),h('div',{style:{overflowWrap:'anywhere',userSelect:'text'}},draft.dir),hint('未找到 .dsh/work-follow。四个阶段已填入默认值，可按需修改；只有保存后才创建配置目录并进入工作台。'),catalogState==='loading'?hint('正在加载模型列表；也可先使用本地模式。'):catalogState==='error'?hint('模型列表加载失败，可先使用本地模式，之后再更改。'):null,
-  h('div',{style:{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(min(100%,320px),1fr))',gap:12}},...names.map((name,i)=>{
-   const key='stage-'+(i+1),s=draft.stages[key];const models=[{id:'local:template',label:'本地模式 · 不调用 AI'},...catalog];if(!models.some(m=>m.id===s.model))models.push({id:s.model,label:s.model});
-   return h('section',{key,style:card},h('h2',{style:{...headingStyle,fontSize:17}},(i+1)+' · '+name),label('阶段描述（仅展示）',h('input',{required:true,value:s.description,disabled:opening,style:field,onChange:e=>change(key,'description',e.target.value)})),label('阶段模型',h('select',{value:s.model,disabled:opening,style:field,onChange:e=>change(key,'model',e.target.value)},...models.map(m=>h('option',{key:m.id,value:m.id},m.label)))),label('产物目录（相对项目根目录，留空不落盘）',h('input',{value:s.artifactDir??'',disabled:opening,style:field,onChange:e=>change(key,'artifactDir',e.target.value.trim()?e.target.value:null)})),h('details',null,h('summary',{},'查看工作台内置阶段约束'),h('pre',{style:{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}},draft.rules[i])));
-  })),notice,btn(opening?'正在保存…':'保存配置并进入工作台',{type:'submit'}));
+ return h('form',{style:shell,onSubmit:save,'aria-busy':opening},h('div',{style:{display:'flex',alignItems:'center',gap:12,flexWrap:'wrap'}},h('h1',{ref:heading,tabIndex:-1,style:{...headingStyle,flex:'1 1 260px'}},'初始化工作台项目'),btn('返回',{onClick:()=>{setDraft(null);fail('');status('')}})),h('div',{style:{overflowWrap:'anywhere',userSelect:'text'}},draft.dir),hint('此项目尚未初始化。确认后创建工作台项目标识；阶段及顺序由工作台共享流程配置决定，模型和产物目录在工作流中设置。'),notice,btn(opening?'正在初始化…':'初始化并进入工作台',{type:'submit'}));
 }
 
 
@@ -216,30 +212,19 @@ function ProjectPanel({ctx,ws,allowPick,allowRegister,allowOpenPath,renderFactor
 // Why two layers: ui-renderer standardKit hands SessionProvider/renderSlot to
 // an entry ONLY when its registration declares a non-root child slot, so the
 // workbench main registration declares 'workbench.stage.conversation'.
-// SAFE retain: retain() synchronously publishes retention into the session
-// list store (retainScope -> publishRetention -> list.set), so it must never
-// run inside a list.subscribe callback (the prior GUI freeze cause).
+// Retain in an effect rather than a store subscription, avoiding synchronous
+// re-entry when retention publishes a Client snapshot.
 // Error/placeholder states are text-only; the session stays reachable from the
 // DSH sidebar (no in-workbench jump button by design).
-const EMPTY_SESSION_LIST={byId:{}};
 function EmbeddedStageConversation({ctx,sessionId,SessionProvider,renderSlot}){
  const sessions=ctx.get('sessions');
- // Subscribe to the session list so a session that syncs in slightly after
- // prepare still triggers a re-render (otherwise it sticks at "正在同步").
- const subscribe=React.useCallback(cb=>sessions?sessions.list.subscribe(cb):()=>{},[sessions]);
- const getSnap=React.useCallback(()=>sessions?sessions.list.getSnapshot():EMPTY_SESSION_LIST,[sessions]);
- const list=React.useSyncExternalStore(subscribe,getSnap);
- const summary=sessionId?list.byId[sessionId]:undefined;
- // A freshly prepared stage session is blank (constraints injected, no user turn
- // yet). It must still embed so the composer is reachable. Ready = present in list.
- const ready=!!summary;
  // Cache retained references per session: switching back to a visited stage reuses
  // the live connection instantly instead of re-retaining (the "正在连接" flash that
  // looked like re-creation). All are released together when the view unmounts.
  const cache=React.useRef(new Map());
  const [,force]=React.useState(0);
  React.useEffect(()=>{
-  if(!sessionId||!ready||!sessions)return;
+  if(!sessionId||!sessions)return;
   if(cache.current.has(sessionId))return;
   let alive=true;const controller=new AbortController();
   const entry={ref:null,ready:false,error:'',controller};
@@ -250,11 +235,11 @@ function EmbeddedStageConversation({ctx,sessionId,SessionProvider,renderSlot}){
    Promise.resolve(ref.ready).then(()=>{if(alive){entry.ready=true;force(v=>v+1)}}).catch(e=>{if(alive){entry.error=e?.message||'会话连接失败';force(v=>v+1)}});
   }catch(e){if(alive){entry.error=e?.message||'会话尚未就绪';force(v=>v+1)}}
   return()=>{alive=false};
- },[sessionId,ready,sessions]);
+ },[sessionId,sessions]);
  React.useEffect(()=>{const c=cache.current;return()=>{for(const e of c.values()){e.controller.abort();e.ref?.release()}c.clear()}},[]);
  const entry=sessionId?cache.current.get(sessionId):undefined;
  if(!sessions)return h('div',{role:'alert'},'当前 DSH 未提供会话服务，无法嵌入；会话仍可从 DSH 侧栏打开。');
- if(!ready)return h('div',{role:'status'},'阶段会话尚未开始或正在同步…');
+ if(!sessionId)return h('div',{role:'status'},'阶段会话尚未开始。');
  if(entry?.error)return h('div',{role:'alert'},'无法嵌入该阶段会话：'+entry.error+'。会话仍可从 DSH 侧栏打开。');
  const reference=entry?.ready?entry.ref:null;
  if(!reference||reference.sessionId!==sessionId)return h('div',{role:'status'},'正在连接阶段会话…');
@@ -276,6 +261,206 @@ function StageConversationPanel({sessionId,useSession,useConversation,useSession
  return renderFactorySlot('conversation.content',{variant:'embedded',phase,hero,onWorkspaceSelected:openWorkspace},{slots:{views:EmbeddedChatView},fallback:h('div',{role:'alert'},'当前 DSH 未提供原生会话组件。')});
 }
 function EmbeddedChatView(props){return props.renderSlot('conversation.session',{view:'chat'})}
+
+// New-format workbench is kept separate until its full Host lifecycle is ready.
+function DynamicWorkbench({ctx,project,workflow,catalog,SessionProvider,renderSlot,onCloseWorkflow,leaveRef,flushRef}){
+ const [state,setState]=React.useState(workflow.state),[revision,setRevision]=React.useState(workflow.revision),[error,setError]=React.useState(''),[busy,setBusy]=React.useState(false),[sessionId,setSessionId]=React.useState(null),[sessionError,setSessionError]=React.useState(''),[retrySession,setRetrySession]=React.useState(0),[quickPending,setQuickPending]=React.useState(false),[contextNotice,setContextNotice]=React.useState(''),[stageContext,setStageContext]=React.useState(''),[modelDraft,setModelDraft]=React.useState(''),[artifactDraft,setArtifactDraft]=React.useState(''),[candidate,setCandidate]=React.useState(null);
+ const active=state.flow.stages.find(item=>item.instanceId===state.currentStageId);
+ const entry=active?state.entries[active.instanceId]:null;
+ const dirty=modelDraft!==(entry?.model??'')||artifactDraft!==(entry?.artifactDir??'');
+ const saving=React.useRef(false);
+ const uncertain=React.useRef(false);
+ const preparing=React.useRef(new Map());
+ const actionGate=React.useRef(false);
+ const [confirm,confirmDialog]=useConfirm();
+ const [requirement,setRequirement]=React.useState(''),[planPath,setPlanPath]=React.useState(''),[planPreview,setPlanPreview]=React.useState(null),[sendUncertain,setSendUncertain]=React.useState(false),[planNotice,setPlanNotice]=React.useState('');
+ const requirementDirty=active?.capability==='plan'&&requirement!==(entry?.requirement??'');
+ // The outer project navigation cannot discard a pending configuration edit.
+ React.useEffect(()=>{
+  const check=async()=>{if(uncertain.current)throw Error('上次保存结果不确定，请先重新读取工作流核对磁盘状态。');if(sendUncertain)throw Error('请先核对需求是否已发送。');if(saving.current||busy||dirty||requirementDirty)throw Error('请先保存阶段配置和需求，或等待当前操作完成。')};
+  const leave=async()=>{try{await check();onCloseWorkflow()}catch(e){setError(e.message)}};
+  if(leaveRef)leaveRef.current=leave;
+  if(flushRef)flushRef.current=check;
+  return()=>{if(leaveRef)leaveRef.current=null;if(flushRef)flushRef.current=null};
+ });
+ React.useEffect(()=>{setModelDraft(entry?.model??'');setArtifactDraft(entry?.artifactDir??'');setCandidate(null)},[active?.instanceId]);
+ React.useEffect(()=>{setRequirement(entry?.requirement??'');setPlanPath('');setPlanPreview(null);setSendUncertain(false);setPlanNotice('')},[active?.instanceId]);
+ React.useEffect(()=>{
+  let alive=true;setSessionId(null);setSessionError('');setQuickPending(false);setError('');setContextNotice('');setStageContext('');
+  if(!active||entry.model==='local:template')return;
+  const stageId=active.instanceId;
+  projectAPI(ctx,'session/attempt',project.dir,{workflowId:workflow.id,stage:stageId}).then(async attempt=>{
+   if(!alive)return;
+   if(attempt&&attempt.status!=='started')throw Error('阶段会话准备状态未确认，请先核对会话。');
+   let pending=preparing.current.get(stageId);
+   if(!pending){pending=projectAPI(ctx,'session/prepare',project.dir,{workflowId:workflow.id,stage:stageId}).finally(()=>preparing.current.delete(stageId));preparing.current.set(stageId,pending)}
+   const result=await pending;
+   if(!alive)return;
+   if(!result||typeof result.sessionId!=='string'||!result.sessionId)throw Error('宿主未确认阶段会话身份。');
+   const latestAttempt=await projectAPI(ctx,'session/attempt',project.dir,{workflowId:workflow.id,stage:stageId});
+   if(!latestAttempt||latestAttempt.status!=='started'||latestAttempt.sessionId!==result.sessionId)throw Error('阶段会话绑定已变化，请重新打开并核对。');
+   if(!alive)return;
+   if(result.reused){const split=entry.model.indexOf(':');const selected=await projectAPI(ctx,'session/model',project.dir,{workflowId:workflow.id,stage:stageId,provider:entry.model.slice(0,split),model:entry.model.slice(split+1)});if(selected?.synced!==true||selected.sessionId!==result.sessionId)throw Error('无法确认会话模型，请核对后重试。')}
+   if(!alive)return;
+   setSessionId(result.sessionId);setStageContext(result.context??'');if(result.reused)setContextNotice('当前会话沿用创建时的上下文；前序产物后续修改不会自动注入，请在对话中明确提供最新版本。');if(latestAttempt.quick&&['reserved','sent'].includes(latestAttempt.quick.state)){setQuickPending(true);setError('此阶段存在尚未确认的快捷请求，请先核对原生会话，勿重复执行。')}
+  }).catch(e=>{if(alive)setSessionError(e.message||'会话准备失败。')});
+  return()=>{alive=false};
+ },[ctx,project.dir,workflow.id,active?.instanceId,entry?.model,retrySession]);
+ // Persist state before navigating: a failed save must not discard edits.
+ async function reloadState(){
+  if(saving.current)return;
+  if(requirementDirty){const ok=await confirm({title:'重新读取工作流',message:'当前需求草稿尚未保存。重新读取会丢弃该草稿，请先复制备份。确认丢弃并重新读取？',confirmLabel:'丢弃并读取'});if(!ok)return}
+  saving.current=true;setBusy(true);setError('');
+  try{
+   const result=await projectAPI(ctx,'history/load',project.dir,{id:workflow.id});
+   if(!result||result.version!==2||result.id!==workflow.id||!Number.isSafeInteger(result.revision)||result.revision<1||!result.state?.entries?.[result.state.currentStageId])throw Error('工作流身份或版本不匹配。');
+   setState(result.state);setRevision(result.revision);setRequirement(result.state.entries[result.state.currentStageId].requirement??'');setModelDraft(result.state.entries[result.state.currentStageId].model);setArtifactDraft(result.state.entries[result.state.currentStageId].artifactDir??'');setCandidate(null);uncertain.current=false;
+  }catch(e){uncertain.current=true;setError('重新读取失败：'+(e.message||'未知错误')+'。请重试并核对磁盘状态。')}
+  finally{saving.current=false;setBusy(false)}
+ }
+ // Query durable events instead of treating a network timeout as a failed turn.
+ async function reconcileQuick(){
+  if(!active||busy||saving.current||!quickPending)return;
+  saving.current=true;setBusy(true);setError('');
+  try{
+   const result=await projectAPI(ctx,'session/reconcile-quick',project.dir,{workflowId:workflow.id,stage:active.instanceId});
+   const terminal=result?.state==='finished'||result?.state==='failed';setQuickPending(!terminal);
+   setError(!terminal?'尚无法确认快捷请求结果，请继续核对原生会话，勿重复执行。':'快捷请求已核对：'+(result.state==='finished'?'已完成':'已失败')+'。');
+  }catch(e){setQuickPending(true);setError('核对失败：'+(e.message||'未知错误')+'。请求结果仍未确认，请继续核对。')}
+  finally{saving.current=false;setBusy(false)}
+ }
+ // 执行阶段操作前刷新前置上下文；提交动作需要明确授权。
+ async function quickExecute(){
+  if(!active||busy||actionGate.current||!sessionId||quickPending||dirty||requirementDirty||uncertain.current)return;
+  actionGate.current=true;setBusy(true);
+  if(active.capability==='commit'){
+   const ok=await confirm({title:'提交改动文件',message:'将授权本阶段会话执行本地提交。请先核对变更范围；不会自动推送。继续吗？',confirmLabel:'授权提交'});
+   if(!ok){actionGate.current=false;setBusy(false);return}
+  }
+  setError('');setQuickPending(true);
+  try{const current=await projectAPI(ctx,'history/load',project.dir,{id:workflow.id});const binding=await projectAPI(ctx,'session/attempt',project.dir,{workflowId:workflow.id,stage:active.instanceId});if(current.revision!==revision||current.state.currentStageId!==active.instanceId||binding?.status!=='started'||binding.sessionId!==sessionId)throw Error('工作流或会话已变化，未发送执行指令。');await projectAPI(ctx,'session/execute',project.dir,{workflowId:workflow.id,stage:active.instanceId,confirmed:active.capability==='commit'});setError('执行指令已发送，请在右侧会话查看进度；完成后核对请求状态。')}
+  catch(e){try{const attempt=await projectAPI(ctx,'session/attempt',project.dir,{workflowId:workflow.id,stage:active.instanceId});setQuickPending(!!attempt?.quick&&['reserved','sent'].includes(attempt.quick.state));setError((attempt?.quick&&['reserved','sent'].includes(attempt.quick.state)?'执行状态未确认，请先核对请求与会话：':'执行失败：')+(e.message||'未知错误'))}catch{setError('执行状态可能未确认，请先核对请求与会话，勿重复执行：'+(e.message||'未知错误'))}}
+  finally{actionGate.current=false;setBusy(false)}
+ }
+ // 推送必须另行取得用户授权，不把提交授权扩展为远程推送。
+ async function pushChanges(){
+  if(!active||active.capability!=='commit'||busy||actionGate.current||!sessionId||sendUncertain||quickPending||uncertain.current)return;
+  actionGate.current=true;setBusy(true);
+  const ok=await confirm({title:'推送到远程',message:'将授权本阶段会话推送已提交改动。请确认分支和远程仓库正确；不会授权强制推送。继续吗？',confirmLabel:'授权推送'});
+  if(!ok){actionGate.current=false;setBusy(false);return}
+  setError('');
+  try{const current=await projectAPI(ctx,'history/load',project.dir,{id:workflow.id});const binding=await projectAPI(ctx,'session/attempt',project.dir,{workflowId:workflow.id,stage:active.instanceId});if(current.revision!==revision||current.state.currentStageId!==active.instanceId||binding?.status!=='started'||binding.sessionId!==sessionId)throw Error('工作流或会话已变化，未发送推送指令。');await projectAPI(ctx,'session/send',project.dir,{workflowId:workflow.id,stage:active.instanceId,text:'我已知晓并授权本次推送。请把已提交的改动推送到远程仓库（git push）：推送前确认当前分支与远程跟踪分支，推送后报告实际结果；不要强制推送，除非我另行明确要求。'});setError('已发送推送指令，请在右侧会话查看结果。')}
+  catch(e){setSendUncertain(true);setError('推送指令状态未确认，请核对会话，勿重复发送：'+(e.message||'未知错误'))}
+  finally{actionGate.current=false;setBusy(false)}
+ }
+ async function persist(next){
+  if(saving.current)return false;
+  if(uncertain.current){setError('保存状态不确定，请先重新读取工作流。');return false}
+  saving.current=true;setBusy(true);setError('');
+  try{const result=await projectAPI(ctx,'history/save',project.dir,{id:workflow.id,revision,state:next});if(!result||result.id!==workflow.id||!Number.isSafeInteger(result.revision)||result.revision<=revision||!result.state)throw Error('宿主未确认保存版本。');setState(result.state);setRevision(result.revision);return true}
+   catch(e){uncertain.current=true;setError((e.message||'保存失败。')+' 保存结果可能未知，请重新读取工作流核对。');return false}
+  finally{saving.current=false;setBusy(false)}
+ }
+ // 将当前编辑与阶段切换合并为一次版本化保存。
+ async function switchStage(id){if(id===state.currentStageId||busy)return;if(sendUncertain){setError('请先核对需求是否已发送。');return}if(uncertain.current){setError('上次保存结果不确定，请先重新读取工作流。');return}if(modelDraft.length>256||(modelDraft!=='local:template'&&!/^[^:\s\0]+:[^\s\0]+$/u.test(modelDraft))||new TextEncoder().encode(requirement).length>524288){setError('阶段配置或需求无效，无法切换。');return}const entries={...state.entries,[active.instanceId]:{...entry,model:modelDraft,artifactDir:artifactDraft.trim()||null,...(active.capability==='plan'?{requirement}:{})}};if(entry.model==='local:template'&&modelDraft!=='local:template')for(const stage of state.flow.stages){if(stage.instanceId!==active.instanceId&&entries[stage.instanceId].model==='local:template')entries[stage.instanceId]={...entries[stage.instanceId],model:modelDraft}}await persist({...state,currentStageId:id,entries})}
+ // 保存输入以便切换阶段和重新打开工作流后恢复。
+ async function saveRequirement(){if(!active||busy||!requirementDirty)return;if(new TextEncoder().encode(requirement).length>524288){setError('需求不能超过 512 KiB。');return}await persist({...state,entries:{...state.entries,[active.instanceId]:{...entry,requirement}}})}
+ async function changeSettings(){
+   if(!active||busy||saving.current)return;
+   if(uncertain.current){setError('保存状态不确定，请先重新读取工作流。');return}
+   if(modelDraft.length>256||(modelDraft!=='local:template'&&!/^[^:\s\0]+:[^\s\0]+$/u.test(modelDraft))){setError('模型配置格式应为 provider:model，且不包含空白。');return}
+   // Match the previous workbench: choosing the first real model fills only
+   // other unconfigured stages, without overwriting their explicit selections.
+   const entries={...state.entries,[active.instanceId]:{...entry,model:modelDraft,artifactDir:artifactDraft.trim()||null}};
+   if(entry.model==='local:template'&&modelDraft!=='local:template')for(const stage of state.flow.stages){const current=entries[stage.instanceId];if(stage.instanceId!==active.instanceId&&current.model==='local:template')entries[stage.instanceId]={...current,model:modelDraft}}
+   const next={...state,entries};
+  saving.current=true;setBusy(true);setError('');
+  try{
+   const saved=await projectAPI(ctx,'history/save',project.dir,{id:workflow.id,revision,state:next});
+   if(!saved||saved.id!==workflow.id||!Number.isSafeInteger(saved.revision)||saved.revision<=revision||!saved.state)throw Error('宿主未确认保存版本。');
+   setState(saved.state);setRevision(saved.revision);
+   if(sessionId&&modelDraft!==entry.model&&modelDraft!=='local:template'){
+    const split=modelDraft.indexOf(':');
+    try{const result=await projectAPI(ctx,'session/model',project.dir,{workflowId:workflow.id,stage:active.instanceId,provider:modelDraft.slice(0,split),model:modelDraft.slice(split+1)});if(result?.synced!==true)throw Error('宿主未确认会话模型已切换。')}
+    catch(e){setSessionId(null);setError('模型配置已保存，但会话模型同步失败；已停止嵌入会话，请核对模型后重新进入阶段：'+(e.message||'未知错误'))}
+   }
+  }catch(e){uncertain.current=true;setError((e.message||'保存失败。')+' 保存结果可能未知，请重新读取工作流核对。')}
+  finally{saving.current=false;setBusy(false)}
+ }
+ // 自动保存配置和需求；版本冲突保留草稿并停止自动重试。
+ React.useEffect(()=>{if(!active||busy||saving.current||uncertain.current||(!dirty&&!requirementDirty))return;const timer=setTimeout(async()=>{if(saving.current||uncertain.current)return;if(new TextEncoder().encode(requirement).length>524288){setError('需求不能超过 512 KiB。');return}if(modelDraft.length>256||(modelDraft!=='local:template'&&!/^[^:\s\0]+:[^\s\0]+$/u.test(modelDraft))){setError('模型配置格式无效。');return}const entries={...state.entries,[active.instanceId]:{...entry,model:modelDraft,artifactDir:artifactDraft.trim()||null,...(active.capability==='plan'?{requirement}:{})}};if(entry.model==='local:template'&&modelDraft!=='local:template')for(const stage of state.flow.stages){if(stage.instanceId!==active.instanceId&&entries[stage.instanceId].model==='local:template')entries[stage.instanceId]={...entries[stage.instanceId],model:modelDraft}}await persist({...state,entries})},600);return()=>clearTimeout(timer)},[state,revision,active?.instanceId,modelDraft,artifactDraft,requirement,dirty,requirementDirty,busy]);
+ // 自动读取已结束会话的阶段结果；与配置保存互斥，失败不覆盖用户数据。
+ React.useEffect(()=>{
+  if(!active||!sessionId||busy||dirty||requirementDirty||uncertain.current)return;
+  let alive=true,timer;
+  const tick=async()=>{
+   if(!alive||uncertain.current)return;
+   if(saving.current){timer=setTimeout(tick,3000);return}
+   saving.current=true;
+   try{const result=await projectAPI(ctx,'session/capture-result',project.dir,{workflowId:workflow.id,stage:active.instanceId,revision});if(!alive)return;if(!result||!result.record||result.record.id!==workflow.id||!Number.isSafeInteger(result.record.revision))throw Error('宿主未确认阶段结果。');if(result.record.revision!==revision){setState(result.record.state);setRevision(result.record.revision)}}
+   catch(e){if(alive){uncertain.current=true;setError('自动捕获未确认：'+(e.message||'未知错误')+'。请重新读取工作流核对。')}}
+   finally{saving.current=false;if(alive&&!uncertain.current)timer=setTimeout(tick,3000)}
+  };
+  timer=setTimeout(tick,3000);return()=>{alive=false;clearTimeout(timer)};
+ },[ctx,project.dir,workflow.id,active?.instanceId,sessionId,revision,busy,dirty,requirementDirty]);
+ // Read a candidate separately so the user sees exactly what will be saved.
+ async function inspectResult(){if(!active||busy||saving.current||!sessionId)return;if(uncertain.current){setError('保存状态不确定，请先重新读取工作流。');return}if(dirty){setError('请先保存阶段配置。');return}saving.current=true;setBusy(true);setError('');setCandidate(null);try{const result=await projectAPI(ctx,'session/latest',project.dir,{workflowId:workflow.id,stage:active.instanceId});if(!result||result.sessionId!==sessionId)throw Error('阶段会话已变化或无法确认，请重新打开阶段。');if(typeof result.text!=='string'||!result.text.trim()||!Number.isSafeInteger(result.seq)||result.seq<0)throw Error('该会话没有可保存的助手正文。');setCandidate(result)}catch(e){setError(e.message||'读取结果失败。')}finally{saving.current=false;setBusy(false)}}
+ // Saving requires the same committed message still to be the latest on the Host.
+ async function saveResult(){if(!active||!candidate||busy||saving.current)return;if(uncertain.current){setError('保存状态不确定，请先重新读取工作流。');return}if(dirty){setError('请先保存阶段配置，再重新查看结果。');return}saving.current=true;setBusy(true);setError('');let artifact;try{artifact=await projectAPI(ctx,'artifact/create-configured',project.dir,{workflowId:workflow.id,stage:active.instanceId,revision,seq:candidate.seq,text:candidate.text});if(!artifact||!(artifact.path===null||typeof artifact.path==='string'))throw Error('宿主未确认产物路径。');const next={...state,entries:{...state.entries,[active.instanceId]:{...entry,status:'review',document:{path:artifact.path,rendered:candidate.text}}}};const saved=await projectAPI(ctx,'history/save',project.dir,{id:workflow.id,revision,state:next});if(!saved||saved.id!==workflow.id||!Number.isSafeInteger(saved.revision)||saved.revision<=revision||!saved.state)throw Error('宿主未确认保存版本。');setState(saved.state);setRevision(saved.revision);setCandidate(null)}catch(e){uncertain.current=true;setCandidate(null);setError('保存结果未完全确认：'+(e.message||'未知错误')+(artifact?.path?'。已创建文件：'+artifact.path:'')+'。请先核对工作流和产物，再重新读取工作流。')}finally{saving.current=false;setBusy(false)}}
+ // Approval is explicit and never inferred merely from an assistant reply.
+ async function approveResult(){if(!entry||entry.status!=='review'||!entry.document||busy||dirty)return;if(uncertain.current){setError('保存状态不确定，请先重新读取工作流。');return}await persist({...state,entries:{...state.entries,[active.instanceId]:{...entry,status:'approved'}}})}
+ // 从实现阶段的已绑定会话采集变更清单并持久化。
+ async function captureChanges(){
+  if(!active||active.capability!=='implementation'||!sessionId||busy||dirty||uncertain.current)return;
+  setBusy(true);setError('');
+  try{const saved=await projectAPI(ctx,'implementation/save-changes',project.dir,{workflowId:workflow.id,stage:active.instanceId,revision});if(saved?.id!==workflow.id||!saved.state||!Number.isSafeInteger(saved.revision)||saved.revision<=revision)throw Error('宿主未确认变更清单保存。');setState(saved.state);setRevision(saved.revision);setError(saved.state.entries[active.instanceId].changes?.truncated?'清单不完整，不能用于快捷验收或提交；请核对。':'已保存变更清单。')}
+  catch(e){uncertain.current=true;setError('清单保存未确认：'+(e.message||'未知错误')+'。请重新读取工作流。')}
+  finally{setBusy(false)}
+ }
+ // 需求保存到工作流后，明确发送才进入阶段会话。
+ async function sendRequirement(){
+  if(!active||active.capability!=='plan'||busy||!sessionId||!requirement.trim()||sendUncertain)return;
+  setBusy(true);setPlanNotice('');
+  try{await projectAPI(ctx,'session/send',project.dir,{workflowId:workflow.id,stage:active.instanceId,text:requirement});setPlanNotice('需求已发送，请在右侧会话查看。')}
+  catch(e){setSendUncertain(true);setPlanNotice('发送结果未确认，请先检查右侧会话是否收到，避免重复发送：'+(e.message||'未知错误'))}
+  finally{setBusy(false)}
+ }
+ // 导入本地需求文本，仅写入浏览器草稿，不修改项目文件。
+ async function importRequirement(file){
+  if(!file||busy||actionGate.current)return;
+  if(!/\.(md|markdown|txt)$/i.test(file.name)||file.size>524288){setPlanNotice('请选择不超过 512 KiB 的 Markdown 或文本文件。');return}
+  actionGate.current=true;setBusy(true);
+  try{const text=await file.text();if(!text.trim())throw Error('文件内容为空。');setRequirement(text);setPlanNotice('已导入需求，请确认内容后发送。')}catch(e){setPlanNotice('导入失败：'+(e.message||'读取失败'))}finally{actionGate.current=false;setBusy(false)}
+ }
+ // 在采纳前展示 Host 读取的项目方案快照。
+ async function inspectPlan(){
+  if(!active||busy||dirty||!planPath.trim())return;
+  setBusy(true);setPlanPreview(null);setPlanNotice('');
+  try{const doc=await projectAPI(ctx,'plan/inspect',project.dir,{workflowId:workflow.id,stage:active.instanceId,path:planPath.trim()});setPlanPreview(doc)}catch(e){setPlanNotice('读取方案失败：'+(e.message||'未知错误'))}finally{setBusy(false)}
+ }
+ // 采纳时由 Host 重读文件并校验哈希与版本，不覆盖已有结果。
+ async function selectPlan(){
+  if(!active||busy||dirty||!planPreview)return;
+  setBusy(true);setPlanNotice('');
+  try{const saved=await projectAPI(ctx,'plan/select',project.dir,{workflowId:workflow.id,stage:active.instanceId,path:planPreview.path,sha256:planPreview.sha256,revision:planPreview.revision});if(saved?.id!==workflow.id||!saved.state||!Number.isSafeInteger(saved.revision))throw Error('宿主未确认保存结果。');setState(saved.state);setRevision(saved.revision);setPlanPreview(null);setPlanNotice('方案已保存为待审阅结果，请检查并批准。')}catch(e){uncertain.current=true;setError('采纳结果未确认：'+(e.message||'未知错误')+'。请重新读取并核对工作流。');setPlanPreview(null)}finally{setBusy(false)}
+ }
+ const [showPlan,setShowPlan]=React.useState(false);
+ if(!active)return h('div',{role:'alert'},'工作流阶段不存在，未修改原记录。');
+ const color=n=>'var(--dsw-alias-'+n+')',fg=color('label-primary'),soft=color('label-secondary'),ac=color('brand-primary'),edge='1px solid '+color('border-l1'),card={background:color('bg-layer-1'),padding:16,border:edge,borderRadius:12,display:'grid',gap:12,alignContent:'start',minWidth:0},flow={display:'flex',flexWrap:'wrap',gap:8,alignItems:'center'},field={color:fg,background:color('bg-base'),border:edge,padding:'8px 12px',borderRadius:8,font:'inherit',fontSize:13,lineHeight:1.5,width:'100%',boxSizing:'border-box'},el=(tag,style,...kids)=>h(tag,{style},...kids),small=x=>el('small',{color:soft,fontSize:12,lineHeight:1.5},x),head=x=>el('h3',{margin:0,fontSize:14,fontWeight:600,lineHeight:1.4,color:fg},x),pre=x=>el('pre',{whiteSpace:'pre-wrap',overflowWrap:'anywhere',font:'inherit',margin:0,fontSize:12,lineHeight:1.6},x),actions=(...kids)=>el('div',flow,...kids),btn=(label,fn,disabled=false)=>h('button',{type:'button',className:'wb-btn',disabled:busy||disabled,onClick:fn,style:{...field,width:'auto',cursor:'pointer',background:color('bg-layer-1'),color:soft}},label);
+ const css='.wb-btn{transition:background .12s,border-color .12s}.wb-btn:hover:not(:disabled){background:var(--dsw-alias-bg-layer-2);border-color:var(--dsw-alias-border-l2)}.wb-btn:disabled{opacity:.5;cursor:default}.wb-rail{transition:background .12s,border-color .12s}.wb-rail:hover{background:var(--dsw-alias-bg-layer-2);border-color:var(--dsw-alias-border-l2)}';
+ const planStage=state.flow.stages.find(stage=>stage.capability==='plan'&&state.entries[stage.instanceId]?.document?.rendered),planDoc=planStage?state.entries[planStage.instanceId].document:null;
+ const title=el('div',{...flow,gap:12,justifyContent:'space-between'},el('h1',{margin:0,fontSize:18,fontWeight:600,lineHeight:1.3,color:fg},'【'+workflow.name+'】'),planDoc?h('button',{type:'button',onClick:()=>setShowPlan(true),title:planDoc.path||'方案仅保存在工作流中',style:{font:'inherit',fontSize:13,padding:'6px 10px',borderRadius:8,cursor:'pointer'}},'执行方案：'+(planDoc.path?.split(/[\\/]/).pop()||'查看方案')):small('暂无执行方案'));
+ const rail=el('nav',{display:'flex',flexDirection:'column',gap:8,width:148,flex:'none',minHeight:0,overflow:'auto',padding:'0 0 8px'},...state.flow.stages.map((stage,index)=>h('button',{key:stage.instanceId,type:'button',className:'wb-rail',disabled:busy,'aria-current':stage.instanceId===active.instanceId?'step':undefined,onClick:()=>switchStage(stage.instanceId),style:{display:'grid',gap:2,textAlign:'left',cursor:'pointer',padding:'8px 10px',borderRadius:8,border:'1px solid '+color(stage.instanceId===active.instanceId?'border-l2':'border-l1'),borderLeft:stage.instanceId===active.instanceId?'3px solid '+ac:edge,background:color(stage.instanceId===active.instanceId?'bg-layer-2':'bg-layer-1'),color:stage.instanceId===active.instanceId?ac:fg}},el('span',{fontSize:11,letterSpacing:.5,color:stage.instanceId===active.instanceId?ac:soft},(index+1).toString().padStart(2,'0')+' / '+state.flow.stages.length.toString().padStart(2,'0')),el('span',{fontSize:13,fontWeight:600},stage.name))));
+ const notices=h(React.Fragment,null,error?h('div',{role:'alert'},error,uncertain.current?btn('重新读取工作流',reloadState):null):null,quickPending?h('div',{role:'status'},'快捷请求尚待核对。',btn('核对快捷请求',reconcileQuick)):null,contextNotice?h('div',{role:'status'},contextNotice):null,contextNotice&&stageContext?h('details',null,h('summary',null,'查看当前可用阶段上下文'),pre(stageContext)):null);
+ const options=[{id:'local:template',label:'本地模式 · 不创建会话'},...(catalog??[])];if(!options.some(item=>item.id===modelDraft))options.push({id:modelDraft,label:modelDraft});
+ const settings=el('section',card,head('阶段设置 · '+active.name),h('label',{style:{display:'grid',gap:4}},small('阶段模型'),h('select',{style:field,value:modelDraft,disabled:busy,onChange:e=>setModelDraft(e.target.value)},...options.map(option=>h('option',{key:option.id,value:option.id},option.label)))),h('label',{style:{display:'grid',gap:4}},small('产物目录（相对项目根目录）'),h('input',{style:field,value:artifactDraft,disabled:busy,onChange:e=>setArtifactDraft(e.target.value)})),small('配置自动保存；首次选择模型时应用到其他仍为本地模式的阶段。'),h('details',null,h('summary',{style:{cursor:'pointer',fontSize:12,color:soft}},'查看本阶段规则'),pre(active.rules)));
+ const result=el('section',card,head('阶段产物'),entry.document?pre(entry.document.rendered):small('尚无已保存的阶段结果。'),entry.document?.path?small('文件：'+entry.document.path):null,active.capability==='implementation'&&entry.changes?h('div',null,small(entry.changes.truncated?'变更清单不完整，请核对。':'已采集变更文件清单'),h('ul',null,...entry.changes.files.map(file=>h('li',{key:file.path},file.display+'（+'+file.added+' / −'+file.deleted+'）')))):null);
+ const requirementCard=active.capability==='plan'?el('aside',{...card,flex:'1 1 320px'},head('需求输入 · '+active.name),small('粘贴策划需求文档或手动输入需求内容，推送到右侧对话生成方案。'),h('textarea',{value:requirement,rows:10,'aria-label':'需求内容',placeholder:'在此粘贴需求文档，或手动输入需求内容…',style:field,disabled:busy,onChange:e=>setRequirement(e.target.value)}),actions(h('label',{style:{...field,width:'auto',cursor:'pointer',display:'inline-flex',alignItems:'center',gap:6}},'导入文档',h('input',{type:'file',accept:'.md,.markdown,.txt',style:{display:'none'},disabled:busy,onChange:e=>{importRequirement(e.target.files?.[0]);e.target.value=''}}))),small('当前需求约 '+Math.ceil(new TextEncoder().encode(requirement).length/1024)+' KiB · 上限 512 KiB'),head('选择项目中已有方案'),h('label',{style:{display:'grid',gap:4}},small('项目内 Markdown 文件路径'),h('input',{style:field,value:planPath,disabled:busy,onChange:e=>{setPlanPath(e.target.value);setPlanPreview(null)},placeholder:'例如 AIPlan/方案.md'})),actions(btn('查看方案',inspectPlan,dirty||!planPath.trim()||!!entry.document)),entry.document?small('本阶段已有结果，不能覆盖。'):null,planPreview?el('div',card,small(planPreview.path),pre(planPreview.text),actions(btn('确认采纳此方案',selectPlan))):null,planNotice?h('p',{role:'status'},planNotice):null):null;
+ const labels={implementation:'快速执行 · 按方案实现',acceptance:'快速执行 · 验收改动',commit:'快速执行 · 提交改动'},execute=active.capability==='plan'?sendRequirement:quickExecute,execLabel=active.capability==='plan'?'快速执行 · 生成方案':labels[active.capability];
+ const footer=el('div',{display:'grid',gap:12,position:'sticky',bottom:0,background:color('bg-base'),borderTop:edge,padding:'12px 0 4px'},actions(execLabel&&entry.model!=='local:template'?h('button',{type:'button',disabled:busy||!sessionId||dirty||requirementDirty||quickPending||sendUncertain||(active.capability==='plan'&&!requirement.trim()),onClick:execute,style:{font:'inherit',fontSize:13,fontWeight:600,padding:'8px 16px',borderRadius:8,cursor:'pointer',border:'1px solid var(--dsw-alias-state-business-primary)',background:'var(--dsw-alias-state-business-primary)',color:'var(--dsw-alias-bg-base)'}},execLabel):null,active.capability==='commit'&&entry.model!=='local:template'?btn('推送到远程',pushChanges,!sessionId||sendUncertain||quickPending):null,sendUncertain?btn('已核对会话',()=>{setSendUncertain(false);setPlanNotice('请仅在确认会话未收到后重新发送。');setError('请仅在确认会话未收到指令后重新发送。')}):null),small('阶段配置、需求和已完成的会话结果自动保存；保存未确认时请重新读取并核对。'));
+ const preview=showPlan&&planDoc?h('div',{style:{position:'fixed',inset:0,zIndex:1001,background:'rgba(0,0,0,.5)',display:'flex',alignItems:'center',justifyContent:'center',padding:24},onClick:()=>setShowPlan(false)},h('section',{role:'dialog','aria-modal':'true','aria-label':'执行方案',onClick:e=>e.stopPropagation(),style:{width:'min(900px,100%)',maxHeight:'85vh',background:color('bg-base'),color:fg,border:edge,borderRadius:12,padding:20,display:'flex',flexDirection:'column',gap:12}},el('div',{...flow,justifyContent:'space-between'},h('strong',null,'执行方案'),h('button',{type:'button',onClick:()=>setShowPlan(false)},'关闭')),planDoc.path?small('文件：'+planDoc.path):small('方案仅保存在工作流中，尚未归档文件。'),h('pre',{style:{whiteSpace:'pre-wrap',overflowWrap:'anywhere',overflow:'auto',margin:0,font:'inherit',fontSize:13}},planDoc.rendered))):null;
+ return el('section',{color:fg,padding:'16px clamp(16px,3vw,40px)',display:'flex',flexDirection:'column',gap:16,flex:1,minHeight:0},h('style',null,css),title,el('div',{display:'flex',gap:16,flex:1,minHeight:0},rail,el('div',{flex:1,minWidth:0,minHeight:0,overflow:'auto',display:'grid',gap:16,alignContent:'start'},notices,settings,result,requirementCard,footer),el('div',{flex:3,minWidth:0,minHeight:0,display:'flex',flexDirection:'column'},sessionId?h(EmbeddedStageConversation,{ctx,sessionId,SessionProvider,renderSlot}):h('div',{role:sessionError?'alert':'status',style:{flex:1,minHeight:0,display:'flex',alignItems:'center',justifyContent:'center',border:'1px dashed '+color('border-l1'),borderRadius:12,color:soft,padding:16,textAlign:'center'}},sessionError?h(React.Fragment,null,'阶段会话准备失败：'+sessionError,' ',btn('重试连接',()=>setRetrySession(value=>value+1))):entry.model==='local:template'?'本地模式不创建会话：请在左侧选择并保存 DSH 模型':'正在准备阶段会话…'))),confirmDialog,preview);
+}
 
 function Workbench({ctx,project,onProject,catalog,workflow,renderFactorySlot,SessionProvider,renderSlot,onCloseWorkflow,leaveRef,flushRef}){
  const names=['方案分析','代码实现','代码验收','代码提交'], key='dev-workbench.project.v3:'+project.dir+':workflow:'+workflow.id;
@@ -461,7 +646,7 @@ function Workbench({ctx,project,onProject,catalog,workflow,renderFactorySlot,Ses
  return el('section',{color:fg,padding:'16px clamp(16px,3vw,40px)',display:'flex',flexDirection:'column',gap:16,flex:1,minHeight:0},h('style',null,WB_CSS),titleRow,el('div',{display:'flex',gap:16,flex:1,minHeight:0},stageRail,el('div',{flex:1,minWidth:0,minHeight:0,overflow:'auto',display:'grid',gap:16,alignContent:'start'},notices,stageCols,requirementCard,jobCard,footer),el('div',{flex:3,minWidth:0,minHeight:0,display:'flex',flexDirection:'column'},stageSessionId?h(EmbeddedStageConversation,{ctx,sessionId:stageSessionId,SessionProvider,renderSlot}):h('div',{style:{flex:1,minHeight:0,display:'flex',alignItems:'center',justifyContent:'center',border:'1px dashed '+color('border-l1'),borderRadius:12,color:soft,padding:16,textAlign:'center'}},selected.model==='local:template'?'本地模式不创建会话：请在左侧选择一个 DSH 模型，会自动应用到所有阶段':'进入本阶段后自动创建会话，在此对话'))),confirmDialog,preview);
 }
 
-return {inject:['slots','layout','locale','uiWorkspace','workspaces','connection','remote','remote.session','sessions'],apply(ctx){
+return {inject:['slots','layout','locale','uiWorkspace','workspaces','connection','remote','remote.desktopFiles','sessions'],apply(ctx){
 const ns='local-dev-workbench', panel='local-dev-workbench';
 ctx.effect(()=>ctx.locale.register(ns,'en',{entry:'Development workbench',back:'Back to conversation'}));
 ctx.effect(()=>ctx.locale.register(ns,'zh',{entry:'研发工作台',back:'返回会话'}));
@@ -472,7 +657,7 @@ let target=null;const listeners=new Set();
 const navigationTarget=()=>target,consumeNavigation=()=>{target=null},subscribeNavigation=fn=>{listeners.add(fn);return()=>listeners.delete(fn)};
 function navigate(dir,id){target={dir,id,nonce:Date.now()};for(const fn of listeners)fn();ctx.layout.selectPanel(panel);return true}
 function Entry({wide,useWorkspaces}){return h(WorkbenchEntry,{wide,ctx,panel,Icon,control,t,navigate,useWorkspaces})}
-function Page({useWorkspaces,useRemoteAccess,renderFactorySlot,SessionProvider,renderSlot}){const [navigationLocked,setNavigationLocked]=React.useState(false);const ws=useWorkspaces(s=>s);const allowPick=useRemoteAccess('directoryPicker/pick');const allowRegister=useRemoteAccess('workspace/create');const allowOpenPath=useRemoteAccess('session/openWorkspacePath');return h('div',{className:'workbench-ui',style:{display:'flex',flexDirection:'column',height:'100%',width:'100%',minWidth:0,minHeight:0,background:'var(--dsw-alias-bg-base)'}},h('style',null,'.workbench-ui button:not([role="switch"]):not(.workbench-native-chat *){font:inherit;font-size:13px;font-weight:600;border-radius:8px;border:1px solid var(--dsw-alias-state-business-primary)!important;background:var(--dsw-alias-state-business-primary)!important;color:var(--dsw-alias-bg-base)!important;transition:filter .12s,opacity .12s;cursor:pointer}.workbench-ui button:not([role="switch"]):not(.workbench-native-chat *):hover:not(:disabled){filter:brightness(.9)}.workbench-ui button:not([role="switch"]):not(.workbench-native-chat *):active:not(:disabled){filter:brightness(.78)}.workbench-ui button:not(.workbench-native-chat *):disabled{opacity:.5;cursor:not-allowed}.workbench-ui button.wb-rail[aria-current="step"]{background:var(--dsw-alias-bg-layer-2)!important;color:var(--dsw-alias-label-primary)!important;border:2px solid var(--dsw-alias-state-business-primary)!important;box-shadow:inset 4px 0 0 var(--dsw-alias-state-business-primary)}.workbench-ui button.wb-rail[aria-current="step"] span{color:var(--dsw-alias-label-primary)!important}.workbench-ui button.wb-rail:not([aria-current]) span{color:var(--dsw-alias-bg-base)!important}'),h('div',{style:{flex:'none',padding:'4px 12px',borderBottom:'1px solid var(--dsw-alias-border-l1)'}},h('button',{type:'button',style:control,disabled:navigationLocked,title:navigationLocked?'请先保存并返回工作流列表':'返回会话',onClick:()=>ctx.layout.selectPanel(null)},'‹ ',t('back'))),h('div',{style:{flex:1,minHeight:0,overflow:'auto'}},h(ProjectPanel,{ctx,ws,allowPick,allowRegister,allowOpenPath,renderFactorySlot,SessionProvider,renderSlot,navigationTarget,consumeNavigation,subscribeNavigation,navigate,onNavigationLock:setNavigationLocked})))}
+function Page({useWorkspaces,useRemoteAccess,renderFactorySlot,SessionProvider,renderSlot}){const [navigationLocked,setNavigationLocked]=React.useState(false);const ws=useWorkspaces(s=>s);const allowPick=useRemoteAccess('directoryPicker/pick');const allowRegister=useRemoteAccess('workspace/create');const allowOpenPath=useRemoteAccess('desktopFiles/open');return h('div',{className:'workbench-ui',style:{display:'flex',flexDirection:'column',height:'100%',width:'100%',minWidth:0,minHeight:0,background:'var(--dsw-alias-bg-base)'}},h('style',null,'.workbench-ui button:not([role="switch"]):not(.workbench-native-chat *){font:inherit;font-size:13px;font-weight:600;border-radius:8px;border:1px solid var(--dsw-alias-state-business-primary)!important;background:var(--dsw-alias-state-business-primary)!important;color:var(--dsw-alias-bg-base)!important;transition:filter .12s,opacity .12s;cursor:pointer}.workbench-ui button:not([role="switch"]):not(.workbench-native-chat *):hover:not(:disabled){filter:brightness(.9)}.workbench-ui button:not([role="switch"]):not(.workbench-native-chat *):active:not(:disabled){filter:brightness(.78)}.workbench-ui button:not(.workbench-native-chat *):disabled{opacity:.5;cursor:not-allowed}.workbench-ui button.wb-rail[aria-current="step"]{background:var(--dsw-alias-bg-layer-2)!important;color:var(--dsw-alias-label-primary)!important;border:2px solid var(--dsw-alias-state-business-primary)!important;box-shadow:inset 4px 0 0 var(--dsw-alias-state-business-primary)}.workbench-ui button.wb-rail[aria-current="step"] span{color:var(--dsw-alias-label-primary)!important}.workbench-ui button.wb-rail:not([aria-current]) span{color:var(--dsw-alias-bg-base)!important}'),h('div',{style:{flex:'none',padding:'4px 12px',borderBottom:'1px solid var(--dsw-alias-border-l1)'}},h('button',{type:'button',style:control,disabled:navigationLocked,title:navigationLocked?'请先保存并返回工作流列表':'返回会话',onClick:()=>ctx.layout.selectPanel(null)},'‹ ',t('back'))),h('div',{style:{flex:1,minHeight:0,overflow:'auto'}},h(ProjectPanel,{ctx,ws,allowPick,allowRegister,allowOpenPath,renderFactorySlot,SessionProvider,renderSlot,navigationTarget,consumeNavigation,subscribeNavigation,navigate,onNavigationLock:setNavigationLocked})))}
 ctx.slots.inject('main',()=>ctx.slots.register({name:'main',key:panel,children:{'workbench.stage.conversation':{kind:'single',scope:'session',inject:{openWorkspace:(workspaceId,adopt)=>ctx.uiWorkspace.openWorkspace(workspaceId,adopt)}}}},Page));
 ctx.slots.inject('workbench.stage.conversation',()=>ctx.slots.register({name:'workbench.stage.conversation'},StageConversationPanel));
 ctx.slots.inject('sidebar.footer.action',()=>ctx.slots.register({name:'sidebar.footer.action',id:panel,order:12,label:()=>t('entry')},Entry));

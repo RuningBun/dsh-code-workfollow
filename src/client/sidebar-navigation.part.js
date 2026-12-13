@@ -6,7 +6,7 @@ function WorkbenchEntry({wide,ctx,panel,Icon,control,t,navigate,useWorkspaces}){
  const items=data?.items??[];
  async function load(w){
   setRows(r=>({...r,[w.path]:{loading:true}}));
-  try{const info=await projectAPI(ctx,'inspect',w.path);if(!info.initialized){setRows(r=>({...r,[w.path]:{uninitialized:true}}));return}const list=await projectAPI(ctx,'history/list',info.dir,{});setRows(r=>({...r,[w.path]:{items:list.items??[],errors:list.errors??[]}}))}
+  try{const info=await projectAPI(ctx,'project/inspect-configured',w.path);if(!info.initialized){setRows(r=>({...r,[w.path]:{uninitialized:true}}));return}const list=await projectAPI(ctx,'history/list',info.dir,{});setRows(r=>({...r,[w.path]:{items:list.items??[],errors:list.errors??[]}}))}
   catch(e){setRows(r=>({...r,[w.path]:{error:e.message||'读取失败'}}))}
  }
  // On workflow create/delete, reload the expanded workspace in place so a deleted

@@ -12,7 +12,7 @@ async function project(t){
   const base=await fs.realpath(os.tmpdir()),p=await fs.mkdtemp(path.join(base,'attempt-test-'));
   t.after(async()=>{await fs.rm(p,{recursive:true,force:true})});
   await fs.mkdir(path.join(p,'.dsh','work-follow'),{recursive:true});
-  await fs.writeFile(path.join(p,'.dsh','work-follow','workfollow.json'),'{"version":2}');
+  await fs.writeFile(path.join(p,'.dsh','work-follow','workfollow.json'),'{"version":3}');
   return p;
 }
 const intent=(workflowId,stage)=>({workflowId,stage,phase:'方案分析',sessionId:randomUUID(),requestId:randomUUID()});
@@ -132,12 +132,12 @@ test('reverse lookup returns null without an attempt folder and rejects a bad id
   await assert.rejects(findAttemptBySession(p,'not-a-uuid'),/session/i);
 });
 
-test('reverse lookup skips corrupt records and fails closed on a held lock',async t=>{
+test('reverse lookup refuses corrupt records and fails closed on a held lock',async t=>{
   LOCK_DEFAULTS.timeoutMs=150;t.after(()=>{LOCK_DEFAULTS.timeoutMs=8000});
   const p=await project(t),w=randomUUID();
   const a=await stageAttemptOp(p,'create',intent(w,0));
   await fs.writeFile(path.join(p,'.dsh','work-follow','stage-attempts',w+'-1.json'),'{');
-  assert.deepEqual(await findAttemptBySession(p,a.sessionId),{workflowId:w,stage:0,status:'intent',phase:'方案分析'});
+  await assert.rejects(findAttemptBySession(p,a.sessionId),/invalid records/);
   const lock=path.join(p,'.dsh','work-follow','.workflows.lock');
   await fs.mkdir(lock);
   await assert.rejects(findAttemptBySession(p,a.sessionId),/lock/i);

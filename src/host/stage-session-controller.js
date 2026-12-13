@@ -103,12 +103,59 @@ export function createStageSessionController({ sessionController, agents, attemp
       if (!attempt) throw Error('阶段会话不存在。');
       return sessionController.state({ sessionId: attempt.sessionId }, signal ?? new AbortController().signal);
     },
+    // Reconcile a reserved quick request only from its exact committed user
+    // message and the terminal event of the same turn; absence stays unknown.
+    async reconcileQuick({ workflowId, stage, cwd, signal }) {
+      const attempt=await loadAttempt(cwd,workflowId,stage);
+      if(!attempt?.quick)throw Error('没有可核对的快速执行请求。');
+      if(['finished','failed'].includes(attempt.quick.state))return attempt.quick;
+      if(typeof sessionController.events!=='function')throw Error('当前 DSH 不支持读取会话记录。');
+      signal??=new AbortController().signal;
+      const events=[];let beforeSeq,hasMore=true,covered=false;
+      for(let count=0;count<20&&hasMore;count++){
+        const page=await sessionController.events({address:{kind:'session',sessionId:attempt.sessionId},maxMessages:200,...(beforeSeq!==undefined?{beforeSeq}:{})},signal);
+        if(!page||!Array.isArray(page.records)||typeof page.hasMore!=='boolean')return {...attempt.quick,state:'unknown'};
+        const rows=page.records.map(row=>row?.event).filter(event=>event&&Number.isSafeInteger(event.seq));
+        if(rows.length!==page.records.length||rows.some(event=>typeof event.type!=='string'||!event.type))return {...attempt.quick,state:'unknown'};
+        events.push(...rows);hasMore=page.hasMore;
+        if(!hasMore)covered=true;
+        if(!rows.length)break;
+        const earliest=Math.min(...rows.map(event=>event.seq));
+        if(beforeSeq!==undefined&&earliest>=beforeSeq)return {...attempt.quick,state:'unknown'};
+        beforeSeq=earliest;
+        if(beforeSeq<=attempt.quick.baseline){covered=true;break}
+      }
+      if(!covered)return {...attempt.quick,state:'unknown'};
+      events.sort((a,b)=>a.seq-b.seq);
+      if(events.some((event,index)=>event.seq<0||(index>0&&event.seq===events[index-1].seq)))return {...attempt.quick,state:'unknown'};
+      const requests=events.filter(event=>event.seq>attempt.quick.baseline&&event.type==='user/message'&&event.data?.source?.rpcId===attempt.quick.requestId);
+      if(requests.length!==1)return {...attempt.quick,state:'unknown'};
+      const request=requests[0];
+      // One turn/start may belong to this request; a second start or another
+      // user message makes any later end ambiguous.
+      const later=events.filter(event=>event.seq>request.seq);
+      const nextUser=later.find(event=>event.type==='user/message');
+      const starts=later.filter(event=>event.type==='turn/start'&&(!nextUser||event.seq<nextUser.seq));
+      const boundary=[nextUser?.seq,starts[1]?.seq].filter(Number.isSafeInteger).reduce((a,b)=>Math.min(a,b),Infinity);
+      const ends=later.filter(event=>event.seq<boundary&&event.type==='turn/end');
+      const end=ends[0];
+      if(starts.length&&end&&starts[0].seq>end.seq)return {...attempt.quick,state:'unknown'};
+      if(end&&ends.length!==1)return {...attempt.quick,state:'unknown'};
+      const kind=end?.data?.reason?.kind;
+      const state=kind==='completed'?'finished':FAILED_TURN_KINDS.has(kind)?'failed':null;
+      if(!state)return {...attempt.quick,state:'unknown'};
+      signal.throwIfAborted();
+      const result=await attemptOp(cwd,'settleQuick',{workflowId,stage,revision:attempt.revision,requestId:attempt.quick.requestId,state});
+      return result.quick;
+    },
     async wait({ workflowId, stage, cwd, afterSeq, timeoutMs, maxMessages, signal }) {
       const attempt = await loadAttempt(cwd, workflowId, stage);
       if (!attempt) throw Error('阶段会话不存在。');
       signal ??= new AbortController().signal;
       const result = await sessionController.wait({ sessionId: attempt.sessionId, afterSeq, timeoutMs, maxMessages }, signal);
-      if(result.reason==='idle' && attempt.status==='started' && Number.isSafeInteger(attempt.baseline) && typeof sessionController.events==='function') {
+      // Dynamic `started` means the persistent conversation was prepared, not
+      // that a one-shot request is running. Its quick requests have their own journal.
+      if(typeof stage!=='string' && result.reason==='idle' && attempt.status==='started' && Number.isSafeInteger(attempt.baseline) && typeof sessionController.events==='function') {
         const address={kind:'session',sessionId:attempt.sessionId};
         const collected=[];let beforeSeq,hasMore=true;
         for(let guard=0;guard<10&&hasMore;guard++){
@@ -157,7 +204,8 @@ export function createStageSessionController({ sessionController, agents, attemp
       let beforeSeq, hasMore = true;
       for (let guard = 0; guard < 20 && hasMore; guard++) {
         const page = await sessionController.events({ address: { kind: 'session', sessionId }, maxMessages: 200, ...(beforeSeq !== undefined ? { beforeSeq } : {}) }, signal);
-        const evs = (page.records ?? []).map(r => r.event).filter(Boolean);
+        if(!page||!Array.isArray(page.records)||typeof page.hasMore!=='boolean')throw Error('无法确认会话消息分页完整性。');
+        const evs = page.records.map(r => r.event).filter(Boolean);
         collected.push(...evs);
         hasMore = page.hasMore === true;
         if (!evs.length) break;
@@ -179,68 +227,107 @@ export function createStageSessionController({ sessionController, agents, attemp
     // (constraints + prior approved artifacts). inject does not wake the driver,
     // so the user's first chat message is the first turn. Fail-closed: a failed
     // prepare marks the attempt failed and never fabricates a result.
-    async prepare({ workflowId, stage, cwd, rules, documents, model, artifactDir, signal }) {
+    async prepare({ workflowId, stage, definition, cwd, rules, documents, model, artifactDir, signal }) {
       if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) throw Error('工作目录必须是绝对路径。');
       if (!model || typeof model.provider !== 'string' || !model.provider.trim() || typeof model.model !== 'string' || !model.model.trim()) throw Error('必须明确选择模型。');
       signal ??= new AbortController().signal;
+      signal.throwIfAborted();
       const samePath=(a,b)=>process.platform==='win32'?path.resolve(a).toLowerCase()===path.resolve(b).toLowerCase():path.resolve(a)===path.resolve(b);
       const workspace=(workspaceRegistry?.list?.()??[]).find(w=>typeof w.path==='string'&&samePath(w.path,cwd));
       if(!workspace)throw Error('项目尚未登记为 DSH 工作区，无法创建分组会话。请先在 DSH 中登记并重新打开项目。');
+      // Build and validate context before creating any durable intent or Session.
+      const context = buildStageContext({ stage, definition, rules, documents });
+      signal.throwIfAborted();
       const prior = await loadAttempt(cwd, workflowId, stage);
+      signal.throwIfAborted();
       if (prior) {
+        if(typeof stage==='string'&&prior.status!=='started')throw Error('阶段会话准备状态未确认，请先核对会话，不会自动重试。');
+        // Existing conversations retain their original injected context. Do not
+        // silently claim current prior documents were delivered on a reopen.
         try { await workspace.attachSession(prior.sessionId); } catch { /* best-effort grouping */ }
-        return { sessionId: prior.sessionId, reused: true, status: prior.status };
+        return { sessionId: prior.sessionId, reused: true, status: prior.status, contextRefreshed:false, context:typeof stage==='string'?context:undefined };
       }
-      const intent = await attemptOp(cwd, 'create', { workflowId, stage, phase: '阶段' + (stage + 1), sessionId: randomUUID(), requestId: randomUUID() });
+      let intent;
+      signal.throwIfAborted();
+      try {
+        intent = await attemptOp(cwd, 'create', { workflowId, stage, phase: typeof stage === 'string' ? definition.name : '阶段' + (stage + 1), sessionId: randomUUID(), requestId: randomUUID() });
+      } catch (error) {
+        // Another client may have created the durable reservation. Do not create
+        // a second Session or call an uncertain reservation successful.
+        if(error?.code!=='EEXIST')throw error;
+        const existing=await loadAttempt(cwd,workflowId,stage);
+        if(!existing||existing.status!=='started')throw Error('阶段会话正在准备或状态未确认，请稍后核对。');
+        return {sessionId:existing.sessionId,reused:true,status:existing.status,contextRefreshed:false,context:typeof stage==='string'?context:undefined};
+      }
       const sessionId = intent.sessionId;
       try {
         const created = await sessionController.create({ workspaceId: workspace.id, sessionId });
         if (created?.sessionId !== sessionId) throw Error('会话创建返回的 ID 与预分配不一致，请核对后恢复。');
+        signal.throwIfAborted();
         let agent = agents.get(sessionId);
         if (agent?.model && typeof agent.model.select === 'function') {
           await agent.model.select({ provider: model.provider, model: model.model });
         } else if (typeof sessionController.selectModel === 'function') {
           const priorDefault = defaultModel?.currentSelection?.();
-          await sessionController.selectModel({ sessionId, provider: model.provider, model: model.model });
+          const selected=await sessionController.selectModel({ sessionId, provider: model.provider, model: model.model });
           if (priorDefault && typeof defaultModel?.saveSelection === 'function') { try { await defaultModel.saveSelection({ ...priorDefault }); } catch { /* best-effort */ } }
+          if(typeof stage==='string'&&(!selected?.selected||selected.selected.provider!==model.provider||selected.selected.model!==model.model))throw Error('宿主未确认所选模型与请求一致。');
           agent = agents.get(sessionId);
         }
         if (!agent || typeof agent.inject !== 'function') throw Error('会话 Agent 不可用，无法注入阶段约束。');
-        const text = buildStageContext({ stage, rules, documents }) + (typeof artifactDir==='string'&&artifactDir?'\n\n【本阶段产物归档根目录（相对项目根目录）】'+artifactDir:'') + '\n\n【安全约束】未经用户明确授权，不得执行 Git 提交或推送；遵守宿主权限和审批，不得绕过。';
+        signal.throwIfAborted();
+        const text = context + (typeof artifactDir==='string'&&artifactDir?'\n\n【本阶段产物归档根目录（相对项目根目录）】'+artifactDir:'') + '\n\n【安全约束】未经用户明确授权，不得执行 Git 提交或推送；遵守宿主权限和审批，不得绕过。';
         await agent.inject({ id: randomUUID(), role: 'user', content: [{ type: 'text', text }], source: { kind: 'workbench-stage' } });
         const st = await sessionController.state({ sessionId }, signal);
+        if(typeof stage==='string'&&(!Number.isSafeInteger(st?.cursor)||st.cursor<0))throw Error('无法确认阶段会话的初始游标。');
         await attemptOp(cwd, 'transition', { workflowId, stage, revision: intent.revision, status: 'started', baseline: Number.isSafeInteger(st?.cursor) && st.cursor >= 0 ? st.cursor : 0 });
-        return { sessionId, reused: false, status: 'started' };
+        return { sessionId, reused: false, status: 'started', contextRefreshed:true, context:typeof stage==='string'?context:undefined };
       } catch (error) {
         try { await attemptOp(cwd, 'transition', { workflowId, stage, revision: intent.revision, status: 'failed' }); } catch { /* preserve uncertainty */ }
-        const e = new Error('会话准备失败：' + (error.message || '未知错误') + '。未伪造结果，可核对后重试。', { cause: error });
+        const e = new Error('会话准备失败：' + (error.message || '未知错误') + '。未伪造结果，请先核对已创建的会话和阶段记录。', { cause: error });
         e.sessionId = sessionId; throw e;
       }
     },
     // Quick-execute stages 2-4: refresh the prior-artifact context, then send a
     // kickoff instruction to the stage's existing session.
-    async execute({ workflowId, stage, cwd, rules, documents, artifactDir, signal }) {
-      if (!Number.isInteger(stage) || stage < 1 || stage > 3) throw Error('快速执行仅支持第 2-4 阶段。');
+    async execute({ workflowId, stage, definition, cwd, rules, documents, artifactDir, signal }) {
+      const capability = typeof stage === 'string' && definition?.instanceId === stage ? definition.capability : ({1:'implementation',2:'acceptance',3:'commit'})[stage];
+      if (!['implementation','acceptance','commit'].includes(capability)) throw Error('当前阶段不支持快速执行。');
       const attempt = await loadAttempt(cwd, workflowId, stage);
       if (!attempt) throw Error('请先进入本阶段创建会话，再快速执行。');
+      if(typeof stage==='string'&&attempt.status!=='started')throw Error('阶段会话状态未确认，不能快速执行。');
+      if(typeof stage==='string'&&attempt.quick&&['reserved','sent'].includes(attempt.quick.state))throw Error('已有未确认的快速执行请求，请先核对会话。');
+      if(typeof stage==='string'&&(!Array.isArray(documents)||!documents.length))throw Error('缺少执行所需的上游产物。');
       const sessionId = attempt.sessionId;
       signal ??= new AbortController().signal;
-      // Refresh context so the latest prior artifacts are available even if they
-      // changed after the session was first prepared (best-effort; the safety
-      // constraint was already injected at prepare).
-      const agent = agents.get(sessionId);
-      if (agent && typeof agent.inject === 'function') {
-        try { await agent.inject({ id: randomUUID(), role: 'user', content: [{ type: 'text', text: buildStageContext({ stage, rules, documents }) + (typeof artifactDir==='string'&&artifactDir?'\n\n【本阶段产物归档根目录（相对项目根目录）】'+artifactDir:'') }], source: { kind: 'workbench-stage' } }); }
-        catch { /* context already present from prepare */ }
+      let reservation;
+      if(typeof stage==='string'){
+        const state=await sessionController.state({sessionId},signal);
+        if(!Number.isSafeInteger(state.cursor)||state.cursor<0||state.running!==false||!Array.isArray(state.pendingInput)||state.pendingInput.length||!Array.isArray(state.queue)||state.queue.length)throw Error('无法确认会话空闲，未发送执行指令。');
+        reservation=await attemptOp(cwd,'reserveQuick',{workflowId,stage,revision:attempt.revision,requestId:randomUUID(),baseline:state.cursor});
+      }
+      // An injection failure occurs before prompt dispatch. Record that known
+      // failure, but never clear a reservation after prompt has been attempted.
+      try {
+        const agent = agents.get(sessionId);
+        if (agent && typeof agent.inject === 'function') {
+          try { await agent.inject({ id: randomUUID(), role: 'user', content: [{ type: 'text', text: buildStageContext({ stage, definition, rules, documents }) + (typeof artifactDir==='string'&&artifactDir?'\n\n【本阶段产物归档根目录（相对项目根目录）】'+artifactDir:'') }], source: { kind: 'workbench-stage' } }); }
+          catch (error) { if(typeof stage==='string')throw new Error('无法更新阶段上下文，未发送执行指令。',{cause:error}); }
+        } else if(typeof stage==='string') throw Error('阶段会话未激活，无法更新上下文；未发送执行指令。');
+      } catch(error) {
+        if(reservation)try { await attemptOp(cwd,'settleQuick',{workflowId,stage,revision:reservation.revision,requestId:reservation.quick.requestId,state:'failed'}); }
+        catch { /* Preserve the reservation if its durable transition is uncertain. */ }
+        throw error;
       }
       const kickoff = {
-        1: '请基于已提供的第一阶段方案产物开始实际编码实现：逐项落实方案、真实修改相应文件（不要只给示例或占位）。只做编码实现，不要执行方案中的验收或测试验证（那是第三阶段的职责），方案里的验收标准仅用于理解目标。改动内容提炼按工作台统一规范归档到注入上下文给出的本阶段产物目录（artifactDir）：按子系统/模块归入子目录、用模块名命名、合并同类改动，不新建笼统的"标题-日期-uuid"式文件。完成后明确列出你实际改动的文件清单。',
-        2: '请基于已提供的第二阶段变更文件清单进行验收：对照第一阶段方案，核对这些改动是否正确、完整，有无遗漏或越界，检查关键边界与回归风险，并给出明确的验收结论。',
-        3: '我已知晓并授权本次提交。请提交本次改动的文件（以第二阶段变更文件清单为准）：先核对将要提交的内容并生成提交说明，然后执行本地提交；未经我另行明确要求，不要推送到远程。',
-      }[stage];
-      const requestId = randomUUID();
+        implementation: '请基于已提供的方案产物开始实际编码实现：逐项落实方案、真实修改相应文件（不要只给示例或占位）。只做编码实现，不要执行方案中的验收或测试验证。改动内容提炼按工作台统一规范归档到注入上下文给出的本阶段产物目录；完成后明确列出实际改动的文件清单。',
+        acceptance: '请基于已提供的变更文件清单进行验收：对照方案，核对这些改动是否正确、完整，有无遗漏或越界，检查关键边界与回归风险，并给出明确的验收结论。',
+        commit: '我已知晓并授权本次提交。请提交本次改动的文件（以变更文件清单为准）：先核对将要提交的内容并生成提交说明，然后执行本地提交；未经我另行明确要求，不要推送到远程。',
+      }[capability];
+      const requestId = reservation?.quick.requestId??randomUUID();
       const accepted = await sessionController.prompt({ sessionId, requestId, mode: 'queue', content: [{ type: 'text', text: kickoff }] }, signal);
       if (accepted?.accepted !== true) throw Error('宿主未确认接收执行指令。');
+      if(reservation)await attemptOp(cwd,'settleQuick',{workflowId,stage,revision:reservation.revision,requestId,state:'sent'});
       return { sessionId, requestId };
     },
     // Send user-provided content (e.g. the stage-1 requirement) to the stage session.
@@ -248,6 +335,7 @@ export function createStageSessionController({ sessionController, agents, attemp
       if (typeof text !== 'string' || !text.trim()) throw Error('请输入需求内容。');
       const attempt = await loadAttempt(cwd, workflowId, stage);
       if (!attempt) throw Error('请先进入本阶段创建会话。');
+      if(typeof stage==='string'&&attempt.status!=='started')throw Error('阶段会话状态未确认，不能发送消息。');
       const sessionId = attempt.sessionId;
       signal ??= new AbortController().signal;
       const requestId = randomUUID();
@@ -261,6 +349,7 @@ export function createStageSessionController({ sessionController, agents, attemp
       if (typeof provider !== 'string' || !provider.trim() || typeof model !== 'string' || !model.trim()) throw Error('模型配置无效。');
       const attempt = await loadAttempt(cwd, workflowId, stage);
       if (!attempt) return { sessionId: null, synced: false };
+      if(typeof stage==='string'&&attempt.status!=='started')throw Error('阶段会话状态未确认，不能切换模型。');
       const sessionId = attempt.sessionId;
       const agent = agents.get(sessionId);
       if (agent?.model && typeof agent.model.select === 'function') {
@@ -269,34 +358,68 @@ export function createStageSessionController({ sessionController, agents, attemp
       }
       if (typeof sessionController.selectModel === 'function') {
         const priorDefault = defaultModel?.currentSelection?.();
-        await sessionController.selectModel({ sessionId, provider, model });
+        const selected=await sessionController.selectModel({ sessionId, provider, model });
         if (priorDefault && typeof defaultModel?.saveSelection === 'function') { try { await defaultModel.saveSelection({ ...priorDefault }); } catch { /* best-effort */ } }
+        if(typeof stage==='string'&&(!selected?.selected||selected.selected.provider!==provider||selected.selected.model!==model))throw Error('宿主未确认所选模型与请求一致。');
         return { sessionId, synced: true };
       }
       return { sessionId, synced: false };
     },
     // Latest assistant reply text for manual result capture (no auto polling).
-    async latest({ workflowId, stage, cwd, signal }) {
+    async latest({ workflowId, stage, definition, cwd, signal }) {
       const attempt = await loadAttempt(cwd, workflowId, stage);
       if (!attempt) throw Error('阶段会话不存在。');
+      if(typeof stage==='string'&&attempt.status!=='started')throw Error('阶段会话状态未确认，不能读取结果。');
+      if(typeof stage==='string'&&(!Number.isSafeInteger(attempt.baseline)||attempt.baseline<0))throw Error('阶段会话基线未确认，不能读取结果。');
       if (typeof sessionController.events !== 'function') throw Error('当前 DSH 不支持读取会话记录。');
       signal ??= new AbortController().signal;
       const sessionId = attempt.sessionId;
       const textOf = content => Array.isArray(content) ? content.filter(b => b && b.type === 'text' && typeof b.text === 'string').map(b => b.text).join('\n') : '';
-      let beforeSeq;
+      let beforeSeq,complete=false;
+      const messages=[];
       for (let guard = 0; guard < 20; guard++) {
         const page = await sessionController.events({ address: { kind: 'session', sessionId }, maxMessages: 200, ...(beforeSeq !== undefined ? { beforeSeq } : {}) }, signal);
-        const evs = (page.records ?? []).map(r => r.event).filter(Boolean);
+        if(!page||!Array.isArray(page.records)||typeof page.hasMore!=='boolean')throw Error('无法确认会话消息分页完整性。');
+        const evs = page.records.map(r => r?.event).filter(Boolean);
+        if(typeof stage==='string'){
+          if(evs.length!==page.records.length||evs.some(e=>!Number.isSafeInteger(e.seq)||e.seq<0||typeof e.type!=='string'||!e.type))throw Error('会话消息记录无效，无法确认结果。');
+          messages.push(...evs);
+          if(!page.hasMore){complete=true;break}
+          if(!evs.length)break;
+          const earliest=Math.min(...evs.map(e=>e.seq));
+          if(!Number.isSafeInteger(earliest)||(beforeSeq!==undefined&&earliest>=beforeSeq))throw Error('会话消息分页未前进。');
+          beforeSeq=earliest;
+          if(earliest<=(attempt.baseline??-1)){complete=true;break}
+          continue;
+        }
         const assistants = evs.filter(e => e.type === 'assistant/message').sort((a, b) => b.seq - a.seq);
         for (const e of assistants) {
           const text = textOf(e.data?.message?.content);
           // A stage-1 artifact must be a full Markdown plan, not a later short
           // confirmation or link. Preserve the previous artifact otherwise.
           const plan = /^\s*#\s+[^\n]*(?:方案|计划)[^\n]*$/m.test(text) && (text.match(/^\s*##\s+\S/gm) ?? []).length >= 2;
-          if (text.trim() && (stage !== 0 || plan)) return { sessionId, text, seq: e.seq };
+          const isPlan = typeof stage === 'string' ? definition?.instanceId === stage && definition.capability === 'plan' : stage === 0;
+          if (text.trim() && (!isPlan || plan) && Number.isSafeInteger(e.seq) && e.seq>(attempt.baseline??-1)) return { sessionId, text, seq: e.seq };
         }
         if (page.hasMore !== true || !evs.length) break;
-        beforeSeq = Math.min(...evs.map(e => e.seq));
+        const earliest=Math.min(...evs.map(e => e.seq));
+        if(!Number.isSafeInteger(earliest)||(beforeSeq!==undefined&&earliest>=beforeSeq))throw Error('会话消息分页未前进。');
+        beforeSeq = earliest;
+      }
+      if(typeof stage==='string'){
+        if(!complete)throw Error('会话消息记录不完整，无法确认结果。');
+        signal.throwIfAborted();
+        const ordered=messages.filter(e=>Number.isSafeInteger(e.seq)&&e.seq>(attempt.baseline??-1)).sort((a,b)=>a.seq-b.seq);
+        if(ordered.some((event,index)=>index>0&&event.seq===ordered[index-1].seq))throw Error('会话消息序号重复，无法确认结果。');
+        for(let index=ordered.length-1;index>=0;index--){
+          const e=ordered[index];if(e.type!=='assistant/message')continue;
+          const text=textOf(e.data?.message?.content);
+          const plan=/^\s*#\s+[^\n]*(?:方案|计划)[^\n]*$/m.test(text)&&(text.match(/^\s*##\s+\S/gm)??[]).length>=2;
+          if(!text.trim()||(definition?.capability==='plan'&&!plan))continue;
+          const nextBoundary=ordered.slice(index+1).find(item=>item.type==='user/message'||item.type==='turn/start');
+          const ends=ordered.slice(index+1).filter(item=>item.type==='turn/end'&&(!nextBoundary||item.seq<nextBoundary.seq));
+          if(ends.length===1&&ends[0].data?.reason?.kind==='completed')return {sessionId,text,seq:e.seq};
+        }
       }
       return { sessionId, text: '', seq: null };
     },
@@ -306,28 +429,44 @@ export function createStageSessionController({ sessionController, agents, attemp
       const attempt = await loadAttempt(cwd, workflowId, stage);
       if (!attempt) throw Error('阶段会话不存在。');
       if (!workspaceChanges || typeof workspaceChanges.summary !== 'function') throw Error('当前 DSH 未提供工作区变更记录。');
+      if(typeof stage==='string'&&attempt.status!=='started')throw Error('阶段会话状态未确认，不能读取变更。');
+      if(typeof stage==='string'&&(!Number.isSafeInteger(attempt.baseline)||attempt.baseline<0))throw Error('阶段会话基线未确认，不能读取变更。');
       if (typeof sessionController.events !== 'function') throw Error('当前 DSH 不支持读取会话记录。');
       signal ??= new AbortController().signal;
       const sessionId = attempt.sessionId;
       const seqs = [];
-      let beforeSeq;
+      let beforeSeq, complete=false;
       for (let guard = 0; guard < 20; guard++) {
         const page = await sessionController.events({ address: { kind: 'session', sessionId }, maxMessages: 200, ...(beforeSeq !== undefined ? { beforeSeq } : {}) }, signal);
-        const evs = (page.records ?? []).map(r => r.event).filter(Boolean);
-        for (const e of evs) if (e.type === 'workspace/changes') seqs.push(e.seq);
-        if (page.hasMore !== true || !evs.length) break;
-        beforeSeq = Math.min(...evs.map(e => e.seq));
+        if(!page||!Array.isArray(page.records)||typeof page.hasMore!=='boolean')throw Error('无法确认变更事件是否完整。');
+        const evs = page.records.map(r => r?.event).filter(Boolean);
+        if(evs.length!==page.records.length||evs.some(event=>!Number.isSafeInteger(event.seq)||event.seq<0||typeof event.type!=='string'||!event.type))throw Error('变更事件记录无效，无法确认完整性。');
+        for (const e of evs) if (e.type === 'workspace/changes'&&(!Number.isSafeInteger(attempt.baseline)||e.seq>attempt.baseline)) seqs.push(e.seq);
+        if (!page.hasMore){complete=true;break}
+        if(Number.isSafeInteger(attempt.baseline)&&evs.some(e=>e.seq<=attempt.baseline)){complete=true;break}
+        if(!evs.length)break;
+        const earliest=Math.min(...evs.map(e => e.seq));
+        if(!Number.isSafeInteger(earliest)||(beforeSeq!==undefined&&earliest>=beforeSeq))break;
+        beforeSeq = earliest;
       }
       const files = new Map();
-      let added = 0, deleted = 0, truncated = false;
+      signal.throwIfAborted();
+      let added = 0, deleted = 0, truncated = !complete;
+      if(new Set(seqs).size!==seqs.length)throw Error('变更事件序号重复，无法确认完整性。');
       for (const seq of seqs) {
+        signal.throwIfAborted();
         const summary = workspaceChanges.summary(sessionId, seq);
-        if (!summary) continue;
+        if (!summary||!Array.isArray(summary.files)||!Number.isSafeInteger(summary.total)||summary.total<summary.files.length||!Number.isSafeInteger(summary.added)||summary.added<0||!Number.isSafeInteger(summary.deleted)||summary.deleted<0) {truncated=true;continue}
         added += summary.added; deleted += summary.deleted;
+        if(!Number.isSafeInteger(added)||!Number.isSafeInteger(deleted))throw Error('变更统计超出安全范围。');
         if (summary.total > summary.files.length) truncated = true;
+        const seenPaths=new Set();
         for (const f of summary.files) {
-          const key = f.display ?? f.path;
+          if(!f||typeof f.path!=='string'||!f.path.trim()||f.path.includes('\0')||(f.display!==undefined&&(typeof f.display!=='string'||!f.display.trim()||f.display.includes('\0')))||!Number.isSafeInteger(f.added)||f.added<0||!Number.isSafeInteger(f.deleted)||f.deleted<0){truncated=true;continue}
+          if(seenPaths.has(f.path)){truncated=true;continue}seenPaths.add(f.path);
+          const key = f.path;
           const prev = files.get(key);
+          if(!Number.isSafeInteger((prev?.added??0)+f.added)||!Number.isSafeInteger((prev?.deleted??0)+f.deleted))throw Error('文件变更统计超出安全范围。');
           files.set(key, { path: f.path, display: f.display ?? f.path, added: (prev?.added ?? 0) + f.added, deleted: (prev?.deleted ?? 0) + f.deleted, ...(f.binary ? { binary: true } : {}), ...(f.oversized ? { oversized: true } : {}) });
         }
       }

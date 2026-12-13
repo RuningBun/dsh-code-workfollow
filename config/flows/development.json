@@ -1,0 +1,10 @@
+{
+  "id": "development",
+  "name": "研发流程",
+  "stages": [
+    {"id":"analysis","stageId":"dev-plan"},
+    {"id":"implementation","stageId":"dev-implementation"},
+    {"id":"acceptance","stageId":"dev-acceptance"},
+    {"id":"commit","stageId":"dev-commit"}
+  ]
+}

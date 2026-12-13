@@ -19,12 +19,14 @@ function fail(msg){throw new Error(msg)}
 function text(v,max,tag,empty=true){if(typeof v!=='string'||Buffer.byteLength(v)>max||v.includes('\0')||(!empty&&!v.trim()))fail(`${tag}为空、包含空字符或超过大小限制。`);return v}
 function plain(v){return v!==null&&typeof v==='object'&&!Array.isArray(v)}
 function segments(v){text(v,420,'输出目录',false);if(/^[\\/]|[:\x00-\x1f<>"|?*]/.test(v))fail('输出目录必须是项目内的相对路径。');const s=v.split(/[\\/]/);if(s.length>16||s.some((x,n)=>!x||x.startsWith('.')&&!(n===0&&s[0].toLowerCase()===DSH_DIR)||/[. ]$/.test(x)||x.length>100||/^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(x)))fail('输出目录包含不安全的路径片段。');const head=s[0].toLowerCase()===DSH_DIR;if(head&&(s.length===1||s[1].toLowerCase()!==META_NAME.toLowerCase()))fail('输出目录包含不安全的路径片段。');if(head&&(s.length===2||FILES.some(f=>f.toLowerCase()===s[2].toLowerCase())))fail('输出目录不能占用工作流配置路径。');return s}
+/** Validate a dynamic stage's project-relative artifact directory without creating it. */
+export function validateDynamicArtifactDirectory(value){return value===null?null:segments(value).join('/')}
 const same=(a,b)=>path.relative(a,b)==='';
 async function stat(p){try{return await fs.lstat(p)}catch(e){if(e.code==='ENOENT')return null;throw e}}
 async function dirOK(p){const st=await stat(p);if(!st||!st.isDirectory()||st.isSymbolicLink()||!same(await fs.realpath(p),p))fail('项目或子目录不存在、不是普通目录，或经过了链接：'+p);return p}
 async function rootOf(d){text(d,2048,'项目目录',false);if(!path.isAbsolute(d)||d.split(/[\\/]/).includes('..')||(/^\\\\/.test(d))||(process.platform==='win32'&&!/^[a-z]:[\\/]/i.test(d)))fail('请选择本地项目绝对路径。');const root=path.resolve(d),volume=path.parse(root).root;if(root===volume)fail('不能选择磁盘根目录。');let p=volume;for(const part of path.relative(volume,root).split(path.sep)){p=path.join(p,part);await dirOK(p)}return root}
 async function tree(root,parts,create){let p=root;await dirOK(root);for(const x of parts){p=path.join(p,x);if(!await stat(p)){if(!create)return null;try{await fs.mkdir(p,{mode:0o700})}catch(e){if(e.code!=='EEXIST')throw e}}await dirOK(p)}return p}
-async function readOne(p,limit){await dirOK(path.dirname(p));const initial=await stat(p);if(!initial||!initial.isFile()||initial.isSymbolicLink()||initial.nlink!==1||initial.size>limit)fail('配置文件缺失、过大或不是独占普通文件：'+path.basename(p));const f=await fs.open(p,constants.O_RDONLY|(constants.O_NOFOLLOW||0));try{const actual=await f.stat();if(!actual.isFile()||actual.nlink!==1||actual.dev!==initial.dev||actual.ino!==initial.ino||actual.size>limit)fail('读取时文件发生变化。');const buf=Buffer.alloc(limit+1);let off=0;while(off<buf.length){const {bytesRead}=await f.read(buf,off,buf.length-off,off);if(!bytesRead)break;off+=bytesRead}if(off>limit)fail('文件过大。');try{return new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(buf.subarray(0,off))}catch{fail('配置文件必须为 UTF-8：'+path.basename(p))}}finally{await f.close()}}
+async function readOne(p,limit){await dirOK(path.dirname(p));const initial=await stat(p);if(!initial||!initial.isFile()||initial.isSymbolicLink()||initial.nlink!==1||initial.size>limit)fail('配置文件缺失、过大或不是独占普通文件：'+path.basename(p));const f=await fs.open(p,constants.O_RDONLY|(constants.O_NOFOLLOW||0));try{const actual=await f.stat();if(!actual.isFile()||actual.nlink!==1||actual.dev!==initial.dev||actual.ino!==initial.ino||actual.size>limit)fail('读取时文件发生变化。');const buf=Buffer.alloc(limit+1);let off=0;while(off<buf.length){const {bytesRead}=await f.read(buf,off,buf.length-off,off);if(!bytesRead)break;off+=bytesRead}const after=await f.stat(),current=await stat(p);if(off>limit||off!==actual.size||after.size!==actual.size||after.mtimeMs!==actual.mtimeMs||after.ctimeMs!==actual.ctimeMs||!current||current.isSymbolicLink()||current.nlink!==1||current.dev!==actual.dev||current.ino!==actual.ino)fail('读取时文件发生变化。');try{return new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(buf.subarray(0,off))}catch{fail('配置文件必须为 UTF-8：'+path.basename(p))}}finally{await f.close()}}
 const strip=s=>s.replace(/^\uFEFF/,'');
 const DEFAULT_ARTIFACT_DIR=META+'/output', STAGE_KEYS=RULES.map((_,i)=>'stage-'+(i+1));
 const DESCRIPTIONS=['澄清需求并整理为可审阅的实施方案和验收标准。','对照已批准的方案整理实施任务，并提炼后续开发参考文档。','验收方案落实情况及第二阶段的开发参考文档。','核对待提交范围，拟写提交标题和说明，不执行 Git 提交。'];
@@ -82,10 +84,60 @@ async function initialize(root,input){
   throw e;
  }
 }
+/** Initialize a new project without creating fixed stage configuration. */
+export async function initializeDynamicProject(dir){
+ const root=await rootOf(dir),dsh=path.join(root,DSH_DIR),meta=path.join(root,META);
+ if(await stat(meta))fail('工作流配置路径已存在，未覆盖。');
+ let madeDsh=false,madeMeta=false,createdConfig=false;
+ try{
+  try{await fs.mkdir(dsh,{mode:0o700});madeDsh=true}catch(e){if(e.code!=='EEXIST')throw e}
+  await dirOK(dsh);
+  await fs.mkdir(meta,{mode:0o700});madeMeta=true;
+  await dirOK(meta);
+  await exclusive(path.join(meta,CONFIG),JSON.stringify({version:3},null,2)+'\n');createdConfig=true;
+  return {dir:root,initialized:true,version:3};
+ }catch(error){
+  // Never remove a published config after a later failure: another observer may
+  // already have opened it. Only remove a newly created empty directory.
+  if(madeMeta&&!createdConfig)await fs.rmdir(meta).catch(()=>{});
+  if(madeDsh)await fs.rmdir(dsh).catch(()=>{});
+  throw error;
+ }
+}
+/** Inspect a dynamic project without modifying either new or legacy files. */
+export async function inspectDynamicProject(dir){
+ const root=await rootOf(dir),meta=await tree(root,META_PARTS,false);
+ if(!meta)return {dir:root,initialized:false,version:3};
+ const raw=await readOne(path.join(meta,CONFIG),8192);let config;
+ try{config=JSON.parse(strip(raw))}catch{fail('项目配置不是合法 JSON，原文件未修改。')}
+ if(!plain(config)||config.version!==3||Object.keys(config).length!==1)fail('旧版或不支持的项目配置；原文件未修改。');
+ return {dir:root,initialized:true,version:3};
+}
 // Stage replacements before publishing them. Reject stale snapshots and recheck each target;
 // an ordinary write failure restores published values without overwriting later external edits.
 async function save(root,meta,input,old){if(input.revision!==old.snapshot.revision)fail('项目配置已更改，请重新加载后再保存。');if(input.dir!==undefined&&!same(root,input.dir))fail('快照不属于当前项目。');const v=values(input);checkRules(v,old.snapshot.rules);await validateDirs(root,v);const next=records(v),changes=[],published=[];try{for(const i of [0]){if(old.raw[i]===next[i])continue;const tmp=path.join(meta,'.new-'+randomUUID());await exclusive(tmp,next[i]);changes.push({i,tmp,p:path.join(meta,FILES[i])})}if((await readAll(root,meta)).snapshot.revision!==old.snapshot.revision)fail('保存时检测到外部修改，请重新加载。');for(const c of changes){if(await readOne(c.p,c.i?MAX_RULE+3:8192)!==old.raw[c.i])fail('目标文件已变动，请重新加载。');await fs.rename(c.tmp,c.p);published.push(c)}return (await readAll(root,meta)).snapshot}catch(e){for(const c of published.reverse()){if(await readOne(c.p,c.i?MAX_RULE+3:8192)===next[c.i]){await exclusive(c.tmp,old.raw[c.i]);await fs.rename(c.tmp,c.p)}}throw e}finally{for(const c of changes)await fs.unlink(c.tmp).catch(e=>{if(e.code!=='ENOENT')throw e})}}
 function artifactName(title,date){let base=title.normalize('NFC').replace(/[\x00-\x1f\x7f<>:"/\\|?*]/g,' ').replace(/\s+/g,' ').replace(/^[. ]+|[. ]+$/g,'');base=Array.from(base).slice(0,60).join('').replace(/[. ]+$/g,'');if(!base||/^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(base))base='工作台产物';return `${base}-${date.slice(0,10)}-${randomUUID()}.md`}
+/** Create a new uniquely named artifact in a validated project directory. */
+export async function createDynamicArtifact(dir,artifactDir,title,content){
+ const root=await rootOf(dir),rendered=text(content,Infinity,'正文',false);
+ text(title,512,'标题',false);
+ if(!rendered.trim())fail('产物内容为空。');
+ const snapshot=await inspectDynamicProject(root);
+ if(!snapshot.initialized)fail('项目尚未初始化，请先保存工作流配置。');
+ if(artifactDir===null)return {path:null};
+ const meta=await tree(root,META_PARTS,false);
+ const lock=lockPath(meta);
+ try{await fs.mkdir(lock,{mode:0o700})}catch(e){if(e.code==='EEXIST')locked();throw e}
+ try{
+  // Recheck the project marker after acquiring the project write lock.
+  const current=await inspectDynamicProject(root);
+  if(!current.initialized)fail('项目尚未初始化。');
+  const out=await tree(root,segments(artifactDir),true);
+  const file=path.join(out,artifactName(title,new Date().toISOString()));
+  await exclusive(file,rendered);
+  return {path:file};
+ }finally{await dirOK(meta);await fs.rmdir(lock)}
+}
 async function createStageArtifact(out,title,stage,content){
  const raw=title.normalize('NFC').replace(/[\x00-\x1f\x7f<>:"/\\|?*]/g,' ').replace(/\s+/g,' ').replace(/^[. ]+|[. ]+$/g,'');
  const suffix=stage===0?'方案':stage===2?'验收结果':'';

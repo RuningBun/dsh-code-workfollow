@@ -1,0 +1,6 @@
+import test from 'node:test';import assert from 'node:assert/strict';import {summarizeTurn} from './session-turn.js';
+const msg={id:'m1',source:{kind:'user',rpcId:'req'}};const e=(type,data)=>({type,data});
+test('cancelled queued input is not treated as running or finished',()=>{const events=[e('agent/inbox/spliced',{target:'next-turn',start:0,inserted:[msg]}),e('agent/inbox/spliced',{target:'next-turn',start:0,removedCount:1,inserted:[],outcome:'canceled'})];assert.equal(summarizeTurn(events,'req').state,'unknown')});
+test('claim removed before admitted message remains uncertain, not success',()=>{const events=[e('agent/inbox/spliced',{target:'next-turn',start:0,inserted:[msg]}),e('turn/start',{turn:1}),e('agent/inbox/spliced',{target:'next-turn',start:0,removedCount:1,inserted:[]}),e('turn/end',{turn:1,reason:{kind:'aborted'}})];assert.equal(summarizeTurn(events,'req').state,'unknown')});
+test('invalid removals fail closed',()=>{for(const n of [-1,2]){const events=[e('agent/inbox/spliced',{target:'next-turn',start:0,inserted:[msg]}),e('agent/inbox/spliced',{target:'next-turn',start:0,removedCount:n,inserted:[]})];assert.equal(summarizeTurn(events,'req').state,'unknown')}});
+test('invalid replay fails closed',()=>{const e1=[e('agent/inbox/spliced',{target:'next-turn',start:4,inserted:[msg]})];assert.equal(summarizeTurn(e1,'req').state,'unknown')});
