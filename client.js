@@ -330,6 +330,7 @@ function Workbench({ctx,project,onProject,catalog,workflow,renderFactorySlot,Ses
  const [execBusy,setExecBusy]=React.useState(false);
  const [pushBusy,setPushBusy]=React.useState(false);
  const [planPreview,setPlanPreview]=React.useState(false);
+ const planImportInput=React.useRef(null);
  const [gitPushBusy,setGitPushBusy]=React.useState(false);
  const dRef=React.useRef(d);dRef.current=d;
  const artifactPaths=React.useRef({});
@@ -337,8 +338,7 @@ function Workbench({ctx,project,onProject,catalog,workflow,renderFactorySlot,Ses
  // on later captures so a stage keeps one up-to-date artifact, not many copies).
  async function persistArtifact(j,content){
   const known=artifactPaths.current[j]??dRef.current.docs[j]?.path??null;
-  try{const r=await projectAPI(ctx,'artifact',project.dir,{stage:j,title:workflow.name||('阶段'+(j+1)+'产物'),content,path:known});const p=r?.path||null;if(p)artifactPaths.current[j]=p;return p}
-  catch(e){return known}
+  const r=await projectAPI(ctx,'artifact',project.dir,{stage:j,title:workflow.name||('阶段'+(j+1)+'产物'),content,path:known});const p=r?.path||null;if(p)artifactPaths.current[j]=p;return p;
  }
 
  React.useEffect(()=>{let alive=true;if(selected.model==='local:template'){setStageSessionId(null);return;}setStageSessionId(stageSessionCache.current.get(i)??null);(async()=>{try{const a=await projectAPI(ctx,'session/attempt',project.dir,{workflowId:workflow.id,stage:i});if(!alive)return;if(a?.sessionId){stageSessionCache.current.set(i,a.sessionId);setStageSessionId(a.sessionId);return;}let p=prepareInflight.current.get(i);if(!p){p=projectAPI(ctx,'session/prepare',project.dir,{workflowId:workflow.id,stage:i}).finally(()=>{prepareInflight.current.delete(i)});prepareInflight.current.set(i,p)}const r=await p;if(alive){stageSessionCache.current.set(i,r.sessionId);setStageSessionId(r.sessionId)}}catch(e){if(alive)note('自动准备会话失败（阶段'+(i+1)+'）：'+(e?.message||'未知错误')+'。')}})();return()=>{alive=false}},[ctx,project.dir,workflow.id,i,selected.model]);
@@ -349,6 +349,7 @@ function Workbench({ctx,project,onProject,catalog,workflow,renderFactorySlot,Ses
  // Returns null when the stage has produced nothing yet.
  async function captureStage(j){
   try{
+   if(j===0&&dRef.current.docs[0]?.manualImport)return null;
    const r=await projectAPI(ctx,'session/latest',project.dir,{workflowId:workflow.id,stage:j});
    const text=(r?.text||'').trim();
    if(j===1){
@@ -358,7 +359,7 @@ function Workbench({ctx,project,onProject,catalog,workflow,renderFactorySlot,Ses
     return{doc:text?{path:null,rendered:text,model:cfg.stages[stageKey(j)].model,stageRules:cfg.rules[j],draft:false}:null,changes};
    }
    if(text){const p=await persistArtifact(j,text);return{doc:{path:p,rendered:text,model:cfg.stages[stageKey(j)].model,stageRules:cfg.rules[j],draft:false},changes:undefined};}
-  }catch{}
+  }catch(e){note('阶段产物捕捉失败：'+(e?.message||'未知错误')+'，请检查会话和归档目录。')}
   return null;
  }
  // Free stage navigation: switch immediately (responsive), then record the leaving
@@ -390,6 +391,12 @@ function Workbench({ctx,project,onProject,catalog,workflow,renderFactorySlot,Ses
   if(file.size>524288)return note('需求文档不能超过 512 KiB。');
   try{const text=await file.text();if(!text.trim())return note('文档内容为空。');patch({source:text,name:file.name});note('已导入需求文档，可推送生成方案。')}catch(e){note('读取文档失败：'+(e?.message||'未知错误'))}
  }
+ async function importPlan(file){
+  if(!file)return;
+  if(!/\.(md|markdown|txt)$/i.test(file.name))return note('仅支持导入 Markdown 或文本方案。');
+  try{const text=await file.text();if(!text.trim())return note('方案文件内容为空。');const p=await persistArtifact(0,text);sd(v=>{const docs=v.docs.slice();docs[0]={path:p,rendered:text,model:cfg.stages[stageKey(0)].model,stageRules:cfg.rules[0],draft:false,manualImport:true};return{...v,docs}});note('方案已导入，请核对内容并等待工作流自动保存。')}
+  catch(e){note('方案导入失败：'+(e?.message||'未知错误'))}
+ }
  async function pushRequirement(){
   if(pushBusy||i!==0)return;
   const text=(d.source||'').trim();
@@ -417,6 +424,7 @@ function Workbench({ctx,project,onProject,catalog,workflow,renderFactorySlot,Ses
   const tick=async()=>{
    if(!alive)return;
    try{
+    if(i===0&&dRef.current.docs[0]?.manualImport)return;
     const r=await projectAPI(ctx,'session/latest',project.dir,{workflowId:workflow.id,stage:i});
     if(!alive)return;
     const text=(r?.text||'').trim();
@@ -431,7 +439,7 @@ function Workbench({ctx,project,onProject,catalog,workflow,renderFactorySlot,Ses
     if((dRef.current.docs[i]?.rendered||'')===text)return;
     const p=await persistArtifact(i,text);if(!alive)return;
     sd(v=>{const docs=v.docs.slice();docs[i]={path:p,rendered:text,model:cfg.stages[stageKey(i)].model,stageRules:cfg.rules[i],draft:false};return{...v,docs}});
-   }catch{}
+   }catch(e){if(alive)note('阶段产物捕捉失败：'+(e?.message||'未知错误')+'，请检查会话和归档目录。')}
   };
   tick();const timer=setInterval(tick,3000);
   return()=>{alive=false;clearInterval(timer)};
@@ -453,9 +461,10 @@ function Workbench({ctx,project,onProject,catalog,workflow,renderFactorySlot,Ses
  // Artifact card: what this stage produced, by stage kind.
  // Bottom: passive hint only. Artifacts are captured automatically; stages switch freely via the rail.
  const requirementCard=i===0?el('aside',{...card,flex:'1 1 320px'},head('需求输入 · 方案分析'),small('粘贴策划需求文档或手动输入需求内容，推送到右侧对话生成方案。'),h('textarea',{value:d.source,rows:10,'aria-label':'需求内容',placeholder:'在此粘贴策划需求文档，或手动输入需求内容…',style:field,onChange:e=>patch({source:e.target.value})}),actions(h('label',{style:{...field,width:'auto',cursor:'pointer',display:'inline-flex',alignItems:'center',gap:6}},'导入文档',h('input',{type:'file',accept:'.md,.markdown,.txt',style:{display:'none'},onChange:e=>{importRequirement(e.target.files?.[0]);e.target.value=''}}))),small('当前需求约 '+Math.ceil(new TextEncoder().encode(d.source||'').length/1024)+' KiB · 上限 512 KiB')):null;
- const execBtn=(selected.model!=='local:template')?h('button',{type:'button',disabled:(i===0?pushBusy:execBusy)||!!busy||!stageSessionId||(i===0&&!(d.source||'').trim()),onClick:i===0?pushRequirement:quickExecute,style:{font:'inherit',fontSize:13,fontWeight:600,padding:'8px 16px',borderRadius:8,cursor:'pointer',border:'1px solid var(--dsw-alias-state-business-primary)',background:'var(--dsw-alias-state-business-primary)',color:'var(--dsw-alias-bg-base)'}},(i===0?pushBusy:execBusy)?'正在发送…':(i===0?'快速执行 · 生成方案':execLabels[i])):null;
+ const primaryActionStyle={font:'inherit',fontSize:13,fontWeight:600,padding:'8px 16px',borderRadius:8,cursor:'pointer',border:'1px solid var(--dsw-alias-state-business-primary)',background:'var(--dsw-alias-state-business-primary)',color:'var(--dsw-alias-bg-base)'};
+ const execBtn=(selected.model!=='local:template')?h('button',{type:'button',disabled:(i===0?pushBusy:execBusy)||!!busy||!stageSessionId||(i===0&&!(d.source||'').trim()),onClick:i===0?pushRequirement:quickExecute,style:primaryActionStyle},(i===0?pushBusy:execBusy)?'正在发送…':(i===0?'快速执行 · 生成方案':execLabels[i])):null;
  const gitPushBtn=(i===3&&selected.model!=='local:template')?h('button',{type:'button',disabled:gitPushBusy||!!busy||!stageSessionId,onClick:pushChanges,style:{font:'inherit',fontSize:13,fontWeight:600,padding:'8px 16px',borderRadius:8,cursor:'pointer',border:'1px solid var(--dsw-alias-border-l2)',background:'transparent',color:'var(--dsw-alias-label-primary)'}},gitPushBusy?'正在推送…':'推送到远程'):null;
- const footer=el('div',{display:'grid',gap:12,position:'sticky',bottom:0,background:color('bg-base'),borderTop:edge,padding:'12px 0 4px'},el('div',{display:'flex',gap:8,flexWrap:'wrap',alignItems:'center'},execBtn,gitPushBtn),small(storable?'每阶段的最新回复会自动记录为该阶段产物，供后续阶段作为上下文使用；全部自动保存，保存失败会提示重试。':'浏览器无法缓存编辑，保存失败时请留意提示。'));
+  const footer=el('div',{display:'grid',gap:12,position:'sticky',bottom:0,background:color('bg-base'),borderTop:edge,padding:'12px 0 4px'},el('div',{display:'flex',gap:8,flexWrap:'wrap',alignItems:'center'},execBtn,gitPushBtn,i===0?h(React.Fragment,null,h('button',{type:'button',style:primaryActionStyle,onClick:()=>planImportInput.current?.click()},'导入已有方案'),h('input',{ref:planImportInput,type:'file',accept:'.md,.markdown,.txt',style:{display:'none'},onChange:e=>{importPlan(e.target.files?.[0]);e.target.value=''}})):null),small(storable?'第一阶段自动识别结构化方案；也可手动导入已有方案。产物供后续阶段使用，保存失败会提示。':'浏览器无法缓存编辑，保存失败时请留意提示。'));
  const preview=planPreview&&d.docs[0]?h('div',{style:{position:'fixed',inset:0,zIndex:1001,background:'rgba(0,0,0,.5)',display:'flex',alignItems:'center',justifyContent:'center',padding:24},onClick:()=>setPlanPreview(false)},h('section',{role:'dialog','aria-modal':'true','aria-label':'执行方案',onClick:e=>e.stopPropagation(),style:{width:'min(900px,100%)',maxHeight:'85vh',background:color('bg-base'),color:fg,border:edge,borderRadius:12,padding:20,display:'flex',flexDirection:'column',gap:12}},h('div',{style:{...flow,justifyContent:'space-between'}},h('strong',null,'执行方案'),h('button',{type:'button',onClick:()=>setPlanPreview(false)},'关闭')),d.docs[0].path?small('文件：'+d.docs[0].path):small('方案仅保存在工作流中，尚未归档文件。'),h('pre',{style:{whiteSpace:'pre-wrap',overflowWrap:'anywhere',overflow:'auto',margin:0,font:'inherit',fontSize:13}},d.docs[0].rendered))):null;
   // Always split: left workflow management scrolls independently; right native chat fills height (placeholder before the stage starts).
  return el('section',{color:fg,padding:'16px clamp(16px,3vw,40px)',display:'flex',flexDirection:'column',gap:16,flex:1,minHeight:0},h('style',null,WB_CSS),titleRow,el('div',{display:'flex',gap:16,flex:1,minHeight:0},stageRail,el('div',{flex:1,minWidth:0,minHeight:0,overflow:'auto',display:'grid',gap:16,alignContent:'start'},notices,stageCols,requirementCard,jobCard,footer),el('div',{flex:3,minWidth:0,minHeight:0,display:'flex',flexDirection:'column'},stageSessionId?h(EmbeddedStageConversation,{ctx,sessionId:stageSessionId,SessionProvider,renderSlot}):h('div',{style:{flex:1,minHeight:0,display:'flex',alignItems:'center',justifyContent:'center',border:'1px dashed '+color('border-l1'),borderRadius:12,color:soft,padding:16,textAlign:'center'}},selected.model==='local:template'?'本地模式不创建会话：请在左侧选择一个 DSH 模型，会自动应用到所有阶段':'进入本阶段后自动创建会话，在此对话'))),confirmDialog,preview);

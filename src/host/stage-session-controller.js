@@ -292,7 +292,7 @@ export function createStageSessionController({ sessionController, agents, attemp
           const text = textOf(e.data?.message?.content);
           // A stage-1 artifact must be a full Markdown plan, not a later short
           // confirmation or link. Preserve the previous artifact otherwise.
-          const plan = /^\s*#\s+[^\n]*(?:方案|计划)[^\n]*$/m.test(text) && (text.match(/^\s*##\s+\S/gm) ?? []).length >= 2;
+          const plan = /^\s*#\s+\S[^\n]*$/m.test(text) && (text.match(/^\s*##\s+\S/gm) ?? []).length >= 2;
           if (text.trim() && (stage !== 0 || plan)) return { sessionId, text, seq: e.seq };
         }
         if (page.hasMore !== true || !evs.length) break;

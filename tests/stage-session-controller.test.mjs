@@ -257,6 +257,13 @@ test('stage-1 latest skips confirmations and returns most recent complete plan',
  sessionController.events=async()=>({hasMore:false,records:[{event:{type:'assistant/message',seq:2,data:{message:{content:[{type:'text',text:'已核对方案，无需修改。'}]}}}},{event:{type:'assistant/message',seq:1,data:{message:{content:[{type:'text',text:'# 实施方案\n\n## 目标\n内容\n\n## 验收\n内容'}]}}}}]});
  const r=await c.latest({workflowId:w,stage:0,cwd:p});assert.equal(r.seq,1);assert.match(r.text,/实施方案/);
 });
+test('stage-1 accepts a descriptive title without the words plan or proposal',async t=>{
+ const p=await project(t),calls=[],{sessionController,agents}=fakeHost(calls);
+ const c=createStageSessionController({sessionController,agents,attemptOp:stageAttemptOp,workspaceRegistry:{list:()=>[{id:'workspace-1',path:p,attachSession:async()=>{}}]}});
+ const w=randomUUID();await c.start(args(p,w));
+ sessionController.events=async()=>({hasMore:false,records:[{event:{type:'assistant/message',seq:2,data:{message:{content:[{type:'text',text:'已完成，请查看方案。'}]}}}},{event:{type:'assistant/message',seq:1,data:{message:{content:[{type:'text',text:'# Entity 属性重构\n\n## 目标\n内容\n\n## 验收\n内容'}]}}}}]});
+ const r=await c.latest({workflowId:w,stage:0,cwd:p});assert.equal(r.seq,1);assert.match(r.text,/Entity 属性重构/);
+});
 test('latest returns empty text when the session has no assistant reply',async t=>{
   const p=await project(t),calls=[],{sessionController,agents}=fakeHost(calls);
   const c=createStageSessionController({sessionController,agents,attemptOp:stageAttemptOp,workspaceRegistry:{list:()=>[{id:'workspace-1',path:p,attachSession:async()=>{}}]}});
