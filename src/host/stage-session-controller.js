@@ -5,6 +5,19 @@ import { buildStageSessionPrompt, buildStageContext } from '../shared/stage-sess
 // Terminal turn/end reasons that mean the request produced no stage result.
 const FAILED_TURN_KINDS=new Set(['aborted','error','blocked','interrupted','forked','max-tokens']);
 
+/** 识别代码块以外的一、二级 Markdown 标题，避免将示例当作方案。 */
+function isStructuredPlan(text){
+ let fence='',title=false,sections=0;
+ for(const line of text.split(/\r?\n/)){
+  const marker=/^ {0,3}(`{3,}|~{3,})/.exec(line);
+  if(marker){if(!fence)fence=marker[1];else if(marker[1][0]===fence[0]&&marker[1].length>=fence.length)fence='';continue}
+  if(fence)continue;
+  if(/^[\t ]*#[\t ]+[^\s#]/.test(line))title=true;
+  if(/^[\t ]*##[\t ]+[^\s#]/.test(line))sections++;
+ }
+ return title&&sections>=2;
+}
+
 // Durable start intents live in stage-attempt-store; this controller never keeps
 // session/request ids only in memory. An in-flight (intent/started) attempt is
 // never re-dispatched automatically; reconciliation is left to the caller.
@@ -397,7 +410,7 @@ export function createStageSessionController({ sessionController, agents, attemp
           const text = textOf(e.data?.message?.content);
           // A stage-1 artifact must be a full Markdown plan, not a later short
           // confirmation or link. Preserve the previous artifact otherwise.
-          const plan = /^\s*#\s+[^\n]*(?:方案|计划)[^\n]*$/m.test(text) && (text.match(/^\s*##\s+\S/gm) ?? []).length >= 2;
+          const plan = isStructuredPlan(text);
           const isPlan = typeof stage === 'string' ? definition?.instanceId === stage && definition.capability === 'plan' : stage === 0;
           if (text.trim() && (!isPlan || plan) && Number.isSafeInteger(e.seq) && e.seq>(attempt.baseline??-1)) return { sessionId, text, seq: e.seq };
         }
@@ -414,7 +427,7 @@ export function createStageSessionController({ sessionController, agents, attemp
         for(let index=ordered.length-1;index>=0;index--){
           const e=ordered[index];if(e.type!=='assistant/message')continue;
           const text=textOf(e.data?.message?.content);
-          const plan=/^\s*#\s+[^\n]*(?:方案|计划)[^\n]*$/m.test(text)&&(text.match(/^\s*##\s+\S/gm)??[]).length>=2;
+          const plan=isStructuredPlan(text);
           if(!text.trim()||(definition?.capability==='plan'&&!plan))continue;
           const nextBoundary=ordered.slice(index+1).find(item=>item.type==='user/message'||item.type==='turn/start');
           const ends=ordered.slice(index+1).filter(item=>item.type==='turn/end'&&(!nextBoundary||item.seq<nextBoundary.seq));

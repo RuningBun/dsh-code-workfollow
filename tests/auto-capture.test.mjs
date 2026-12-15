@@ -29,3 +29,14 @@ test('捕获完成正文、去重、无结果与空变更',async t=>{
  const again=await invoke('session/capture-result',{...input,revision:result.value.record.revision});assert.equal(again.value.status,'already-captured');
  events[0].data.message.content[0].text='不同结果';assert.equal((await invoke('session/capture-result',{...input,revision:result.value.record.revision})).ok,false);
 });
+
+test('动态方案识别描述性标题并跳过普通确认',async t=>{
+ const dir=await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()),'plan-title-'));t.after(()=>fs.rm(dir,{recursive:true,force:true}));await initializeDynamicProject(dir);
+ let route;const events=[{seq:1,type:'assistant/message',data:{message:{content:[{type:'text',text:'# Entity 属性重构\n\n## 目标\n内容\n\n## 验收\n内容'}]}}},{seq:2,type:'turn/end',data:{reason:{kind:'completed'}}},{seq:3,type:'user/message',data:{}},{seq:4,type:'assistant/message',data:{message:{content:[{type:'text',text:'已核对。'}]}}},{seq:5,type:'turn/end',data:{reason:{kind:'completed'}}}];
+ const sc={async state(){return {cursor:10,running:false,pendingInput:[],queue:[]}},async events(){return {records:events.map(event=>({event})),hasMore:false}}};
+ apply({llm:null,effect:fn=>fn(),get:name=>({sessionController:sc,agents:{get:()=>({})}})[name],connection:{fetch:{register:r=>{route=r}}}});
+ async function invoke(op,input){const req=new Request('http://localhost'+route.path,{method:'POST',body:JSON.stringify({type:'client-request',method:endpoint,rpcId:'t',payload:{op,dir,input}})});return (await(await route.fetch(req)).json()).result}
+ const record=(await invoke('history/create-configured',{name:'测试',flowId:'development'})).value,stage=record.state.currentStageId,sessionId=randomUUID();
+ const attempt=await stageAttemptOp(dir,'create',{workflowId:record.id,stage,phase:'方案分析',sessionId,requestId:randomUUID()});await stageAttemptOp(dir,'transition',{workflowId:record.id,stage,revision:attempt.revision,status:'started',baseline:0});
+ const latest=await invoke('session/latest',{workflowId:record.id,stage});assert.equal(latest.ok,true);assert.equal(latest.value.seq,1);
+});

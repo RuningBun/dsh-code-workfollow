@@ -72,8 +72,26 @@ export function apply(ctx){
   if(!doc.text.trim()||doc.sha256!==input.sha256)throw Error('方案文件已变化或为空，请重新查看。');
   const entry=record.state.entries[input.stage];
   if(entry.document)throw Error('本阶段已有结果，未覆盖。');
-  const state={...record.state,entries:{...record.state.entries,[input.stage]:{...entry,status:'review',document:{path:doc.path,rendered:doc.text}}}};
+  const state={...record.state,entries:{...record.state.entries,[input.stage]:{...entry,status:'review',document:{path:doc.path,rendered:doc.text,manualImport:true}}}};
   return historyOp(dir,'save',{id:input.workflowId,revision:record.revision,state});
+ }
+ /** 导入用户选取的方案，创建阶段产物并写入独立快照。 */
+ async function importProjectPlan(dir,input){
+  if(deleting||typeof dir!=='string'||typeof input?.workflowId!=='string'||typeof input.stage!=='string')throw Error('导入参数无效或工作流正在删除。');
+  const key=JSON.stringify([dir,input.workflowId,input.stage]);
+  if(captures.has(key))throw Error('本阶段正在处理结果，请稍后重试。');
+  captures.add(key);
+  try{
+  const record=await historyOp(dir,'load',{id:input.workflowId});
+  if(record.revision!==input.revision||workflowStage(record.state,input.stage).capability!=='plan')throw Error('工作流已变化或当前阶段不是方案分析。');
+  if(typeof input.text!=='string'||!input.text.trim()||input.text.includes('\0')||Buffer.byteLength(input.text)>524288)throw Error('方案为空、包含空字符或超过 512 KiB。');
+  const entry=record.state.entries[input.stage];
+  if(entry.document)throw Error('本阶段已有结果，未覆盖。');
+  const artifact=await createDynamicArtifact(dir,entry.artifactDir,record.name+' · 方案',input.text);
+  const state={...record.state,entries:{...record.state.entries,[input.stage]:{...entry,status:'review',document:{path:artifact.path,rendered:input.text,manualImport:true}}}};
+  try{return await historyOp(dir,'save',{id:input.workflowId,revision:record.revision,state})}
+  catch(error){throw Error('方案保存未完成，请核对工作流'+(artifact.path?'及已创建文件：'+artifact.path:'')+'。原因：'+(error.message||'未知错误'))}
+  }finally{captures.delete(key)}
  }
  /** 捕获已完成的最新正文及实现变更；同一 Host 内拒绝并发捕获。 */
  async function captureResult(dir,input){
@@ -85,6 +103,7 @@ export function apply(ctx){
   try{
    const record=await historyOp(dir,'load',{id:input.workflowId}),stage=workflowStage(record.state,input.stage),entry=record.state.entries[input.stage];
    if(record.revision!==input.revision)throw Error('工作流已更改，请重新读取。');
+   if(entry.document?.manualImport===true)return {status:'already-captured',record};
    const controller=sessionController(),args={workflowId:input.workflowId,stage:input.stage,cwd:dir};
     const idle=s=>Number.isSafeInteger(s?.cursor)&&s.cursor>=0&&s.running===false&&Array.isArray(s.pendingInput)&&!s.pendingInput.length&&Array.isArray(s.queue)&&!s.queue.length;
     const before=await controller.state(args);
@@ -281,6 +300,6 @@ async function sessionStart(dir,input){
  ctx.connection.fetch.register({path:'/api/'+endpoint,methods:['POST'],requestBody:'buffered',async fetch(request){
    let rpcId='invalid-request',result;try{const raw=await request.text();const m=JSON.parse(raw);if(m.type!=='client-request'||m.method!==endpoint||typeof m.rpcId!=='string'||!m.payload)throw Error('无效工作台请求。');rpcId=m.rpcId;const {op,dir,input}=m.payload;if(op==='run')throw Error('阶段任务必须通过可停止的任务入口启动。');if(op==='history/create')throw Error('请使用服务端流程配置创建工作流。');if(op==='start'&&deleting)throw Error('工作流正在删除，请稍后重试。');let value;if(op?.startsWith('session/')){value=await sessionOp(op,dir,input)}else if(op==='history/delete'){if(deleting)throw Error('工作流正在删除，请稍后重试。');deleting=true;try{if(manager.invoke('active',dir).state!=='none')throw Error('项目有运行中的任务，请等待任务结束后再删除。');const target=await deletionStages(dir,input.id),stages=target.stages,bound=[];for(const s of stages){let a=null;try{a=await stageAttemptOp(dir,'load',{workflowId:input.id,stage:s})}catch(e){if(e?.code!=='ATTEMPT_NOT_FOUND')throw e;}if(a?.quick&&['reserved','sent'].includes(a.quick.state))throw Error('存在未确认的快捷请求，请先核对后再删除工作流。');if(a?.sessionId)bound.push(a.sessionId);}// Check unresolved quick requests before destructive actions.
   // archiveSession(stopActivity:true) stops each session's work as part of archiving.
-  const failed=await archiveSessions(bound);if(failed.length)throw Error('部分会话归档失败，工作流记录已保留，请核对后重试：'+failed.map(item=>item.id+'（'+item.message+'）').join('；'));value=await historyOp(dir,'delete',{...input,expectedRevision:target.revision});const cleanup=[];for(const stage of stages){try{await stageAttemptOp(dir,'delete',{workflowId:input.id,stage})}catch(e){if(e?.code!=='ATTEMPT_NOT_FOUND')cleanup.push({stage,message:e.message||'清理失败'})}}if(cleanup.length)value.attemptCleanupFailed=cleanup}finally{deleting=false}}else value=['start','active','status','cancel'].includes(op)?manager.invoke(op,dir,input):op==='artifact'?await projectOp(dir,'artifact',input):op==='project/inspect-configured'?await inspectDynamicProject(dir):op==='project/initialize-configured'?await initializeDynamicProject(dir):op==='artifact/create-configured'?await createConfiguredArtifact(dir,input):op==='implementation/save-changes'?await saveImplementationChanges(dir,input):op==='plan/inspect'?await inspectProjectPlan(dir,input):op==='plan/select'?await selectProjectPlan(dir,input):op==='flow/list'?await listWorkflowConfigs():op==='stage/list'?await listWorkflowStages():op==='history/create-configured'?await createConfiguredWorkflow(dir,input):op==='history/save'?await saveWorkflow(dir,input):op?.startsWith('history/')?await historyOp(dir,op.slice(8),input):await executeProject(projectOp,ctx.llm,dir,op,input);result={ok:true,value}}catch(e){result={ok:false,error:{code:'dev-workbench/failed',message:e.message||'项目操作失败。',details:{}}}}return Response.json({type:'server-response',rpcId,result},{headers:{'Cache-Control':'no-store'}})
+  const failed=await archiveSessions(bound);if(failed.length)throw Error('部分会话归档失败，工作流记录已保留，请核对后重试：'+failed.map(item=>item.id+'（'+item.message+'）').join('；'));value=await historyOp(dir,'delete',{...input,expectedRevision:target.revision});const cleanup=[];for(const stage of stages){try{await stageAttemptOp(dir,'delete',{workflowId:input.id,stage})}catch(e){if(e?.code!=='ATTEMPT_NOT_FOUND')cleanup.push({stage,message:e.message||'清理失败'})}}if(cleanup.length)value.attemptCleanupFailed=cleanup}finally{deleting=false}}else value=['start','active','status','cancel'].includes(op)?manager.invoke(op,dir,input):op==='artifact'?await projectOp(dir,'artifact',input):op==='project/inspect-configured'?await inspectDynamicProject(dir):op==='project/initialize-configured'?await initializeDynamicProject(dir):op==='artifact/create-configured'?await createConfiguredArtifact(dir,input):op==='implementation/save-changes'?await saveImplementationChanges(dir,input):op==='plan/inspect'?await inspectProjectPlan(dir,input):op==='plan/select'?await selectProjectPlan(dir,input):op==='plan/import'?await importProjectPlan(dir,input):op==='flow/list'?await listWorkflowConfigs():op==='stage/list'?await listWorkflowStages():op==='history/create-configured'?await createConfiguredWorkflow(dir,input):op==='history/save'?await saveWorkflow(dir,input):op?.startsWith('history/')?await historyOp(dir,op.slice(8),input):await executeProject(projectOp,ctx.llm,dir,op,input);result={ok:true,value}}catch(e){result={ok:false,error:{code:'dev-workbench/failed',message:e.message||'项目操作失败。',details:{}}}}return Response.json({type:'server-response',rpcId,result},{headers:{'Cache-Control':'no-store'}})
  }});
 }

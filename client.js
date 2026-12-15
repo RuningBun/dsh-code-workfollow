@@ -89,40 +89,9 @@ function WorkflowHome({ctx,project,onOpen}){
  return h('section',{style:shell},h('h1',null,'工作流列表'),h('p',null,'打开已有工作流，或创建一个新工作流。'),notice,confirmDialog,createForm,h('div',{style:{display:'grid',gap:10}},busy?h('div',{role:'status'},'正在读取工作流…'):items.length===0?h('p',null,'暂无工作流，可使用上方表单创建。'):items.map(w=>h('article',{key:w.id,style:{border:edge,borderRadius:10,padding:14,display:'flex',gap:12,alignItems:'center',flexWrap:'wrap'}},h('div',{style:{flex:'1 1 260px',minWidth:0}},h('strong',null,w.name),h('div',{style:{color:v('label-secondary'),fontSize:12}},'阶段：'+(w.stageName??'未知')+' · 状态：'+({'ready':'可执行','running':'运行中','review':'待审阅','approved':'已批准','failed':'失败'}[w.status]??'未知')+' · 保存：'+new Date(w.updatedAt).toLocaleString())),btn('打开',()=>run(async()=>{const r=await projectAPI(ctx,'history/load',project.dir,{id:w.id});if(r.version!==2)throw Error('工作流版本不受支持。');onOpen(r)})),btn('删除',async()=>{const ok=await confirm({title:'删除工作流',message:'确定删除工作流“'+w.name+'”？此操作不可撤销。工作台会尝试停止并归档绑定的会话，已归档文档不受影响。',confirmLabel:'删除'});if(!ok)return;run(async()=>{const r=await projectAPI(ctx,'history/delete',project.dir,{id:w.id,revision:w.revision});try{const k='dev-workbench.last-workflow.v1:'+project.dir;if(localStorage.getItem(k)===w.id)localStorage.removeItem(k)}catch{}setItems(current=>current.filter(item=>item.id!==w.id));window.dispatchEvent(new Event('workbench-workflows-changed'));if(r?.attemptCleanupFailed?.length)setError('工作流已删除，但部分阶段绑定未能清理。')})})))));
 }
 
-// Floating tree toggled ONLY by the workbench entry; it never auto-closes on
-// outside clicks or on navigation, so it stays put until the entry is clicked again.
-function WorkbenchEntry({wide,ctx,panel,Icon,control,t,navigate,useWorkspaces}){
- const [open,setOpen]=React.useState(false),[expanded,setExpanded]=React.useState(null),[rows,setRows]=React.useState({});
- const data=useWorkspaces(s=>s);
- const items=data?.items??[];
- async function load(w){
-  setRows(r=>({...r,[w.path]:{loading:true}}));
-  try{const info=await projectAPI(ctx,'project/inspect-configured',w.path);if(!info.initialized){setRows(r=>({...r,[w.path]:{uninitialized:true}}));return}const list=await projectAPI(ctx,'history/list',info.dir,{});setRows(r=>({...r,[w.path]:{items:list.items??[],errors:list.errors??[]}}))}
-  catch(e){setRows(r=>({...r,[w.path]:{error:e.message||'读取失败'}}))}
- }
- // On workflow create/delete, reload the expanded workspace in place so a deleted
- // entry disappears without collapsing the tree.
- React.useEffect(()=>{if(!open||!expanded)return;const refresh=()=>{const w=items.find(x=>x.path===expanded);if(w)load(w)};window.addEventListener('workbench-workflows-changed',refresh);return()=>window.removeEventListener('workbench-workflows-changed',refresh)},[open,expanded,items,ctx]);
- function toggle(w){if(expanded===w.path){setExpanded(null);return}setExpanded(w.path);load(w)}
- function choose(dir,id){navigate(dir,id)}
- const button={...control,width:'100%',textAlign:'left',justifyContent:'flex-start',overflowWrap:'anywhere'};
- const listAction={...button,borderTop:'1px solid var(--dsw-alias-border-l1)',marginTop:6,paddingTop:8,color:'var(--dsw-alias-label-secondary)',fontSize:12};
- return h('div',{style:{position:'relative'}},
-  h('button',{type:'button',style:control,title:t('entry'),'aria-label':t('entry'),'aria-expanded':open,onClick:()=>setOpen(v=>!v)},h(Icon),wide?h('span',null,t('entry')):null),
-  open?h('div',{style:{position:'absolute',bottom:'100%',left:0,width:300,maxHeight:'min(70vh,560px)',overflow:'auto',zIndex:1000,background:'var(--dsw-alias-bg-layer-1)',color:'var(--dsw-alias-label-primary)',border:'1px solid var(--dsw-alias-border-l2)',borderRadius:8,padding:8,boxShadow:'0 8px 24px rgba(0,0,0,.25)'}},
-   h('strong',null,'研发工作台'),
-   h('button',{type:'button',style:button,onClick:()=>ctx.layout.selectPanel(panel)},'打开工作台'),
-   items.length?items.map(w=>h('div',{key:w.workspaceId??w.path},
-    h('button',{type:'button',style:button,'aria-expanded':expanded===w.path,title:w.path,onClick:()=>toggle(w)},(expanded===w.path?'▾ ':'▸ ')+(w.title||w.name||w.path)),
-    expanded===w.path?h('div',{style:{paddingLeft:16}},
-     rows[w.path]?.loading?'正在读取…'
-     :rows[w.path]?.uninitialized?h('button',{type:'button',style:button,onClick:()=>choose(w.path,null)},'未初始化 · 打开项目')
-     :rows[w.path]?.error?h('div',{role:'alert'},rows[w.path].error)
-     :h(React.Fragment,null,
-      (rows[w.path]?.items??[]).map(it=>h('button',{type:'button',key:it.id,style:button,onClick:()=>choose(w.path,it.id)},it.name)),
-      rows[w.path]?.errors?.length?h('div',{role:'alert'},'部分工作流读取失败'):null,
-      rows[w.path]?.items?.length?null:h('div',null,'暂无工作流'),
-      h('button',{type:'button',style:listAction,onClick:()=>choose(w.path,null)},'≡ 打开工作流列表'))):null)):h('div',null,'暂无历史工作区')):null);
+// Global panel-list icon; the native sidebar owns the button and label.
+function WorkbenchEntry({size,Icon}){
+ return h(Icon,{size:size??16});
 }
 
 async function projectAPI(ctx,op,dir,input){const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),op==='run'?180000:20000);try{const result=await ctx.connection.rpc.call('/api','localDevWorkbench/project',{op,dir,input},controller.signal);if(!result.ok)throw Error(result.error?.message||'DSH 工作台服务未就绪，请重新打开面板。');return result.value}catch(e){if(controller.signal.aborted)throw Error('等待 DSH 响应超时，请重试。');throw e}finally{clearTimeout(timer)}}
@@ -432,6 +401,16 @@ function DynamicWorkbench({ctx,project,workflow,catalog,SessionProvider,renderSl
   actionGate.current=true;setBusy(true);
   try{const text=await file.text();if(!text.trim())throw Error('文件内容为空。');setRequirement(text);setPlanNotice('已导入需求，请确认内容后发送。')}catch(e){setPlanNotice('导入失败：'+(e.message||'读取失败'))}finally{actionGate.current=false;setBusy(false)}
  }
+ // 导入稳定版支持的已有方案，直接保存为本阶段产物。
+ async function importPlan(file){
+  if(!file||busy||actionGate.current||saving.current||!active||active.capability!=='plan'||dirty||requirementDirty||uncertain.current)return;
+  if(!/\.(md|markdown|txt)$/i.test(file.name)||file.size>524288){setPlanNotice('请选择不超过 512 KiB 的 Markdown 或文本方案。');return}
+  if(entry.document){setPlanNotice('本阶段已有结果，未覆盖。');return}
+  actionGate.current=true;setBusy(true);setPlanNotice('');let sent=false;
+  try{const text=await file.text();if(!text.trim())throw Error('方案文件内容为空。');sent=true;const saved=await projectAPI(ctx,'plan/import',project.dir,{workflowId:workflow.id,stage:active.instanceId,revision,text});if(saved?.id!==workflow.id||!saved.state||!Number.isSafeInteger(saved.revision)||saved.revision<=revision)throw Error('宿主未确认保存。');setState(saved.state);setRevision(saved.revision);setPlanNotice('方案已导入。')}
+  catch(e){if(sent){uncertain.current=true;setError('方案导入未确认：'+(e.message||'未知错误')+'。请重新读取工作流核对。')}else setPlanNotice('方案导入失败：'+(e.message||'未知错误'))}
+  finally{actionGate.current=false;setBusy(false)}
+ }
  // 在采纳前展示 Host 读取的项目方案快照。
  async function inspectPlan(){
   if(!active||busy||dirty||!planPath.trim())return;
@@ -457,7 +436,7 @@ function DynamicWorkbench({ctx,project,workflow,catalog,SessionProvider,renderSl
  const result=el('section',card,head('阶段产物'),entry.document?pre(entry.document.rendered):small('尚无已保存的阶段结果。'),entry.document?.path?small('文件：'+entry.document.path):null,active.capability==='implementation'&&entry.changes?h('div',null,small(entry.changes.truncated?'变更清单不完整，请核对。':'已采集变更文件清单'),h('ul',null,...entry.changes.files.map(file=>h('li',{key:file.path},file.display+'（+'+file.added+' / −'+file.deleted+'）')))):null);
  const requirementCard=active.capability==='plan'?el('aside',{...card,flex:'1 1 320px'},head('需求输入 · '+active.name),small('粘贴策划需求文档或手动输入需求内容，推送到右侧对话生成方案。'),h('textarea',{value:requirement,rows:10,'aria-label':'需求内容',placeholder:'在此粘贴需求文档，或手动输入需求内容…',style:field,disabled:busy,onChange:e=>setRequirement(e.target.value)}),actions(h('label',{style:{...field,width:'auto',cursor:'pointer',display:'inline-flex',alignItems:'center',gap:6}},'导入文档',h('input',{type:'file',accept:'.md,.markdown,.txt',style:{display:'none'},disabled:busy,onChange:e=>{importRequirement(e.target.files?.[0]);e.target.value=''}}))),small('当前需求约 '+Math.ceil(new TextEncoder().encode(requirement).length/1024)+' KiB · 上限 512 KiB'),head('选择项目中已有方案'),h('label',{style:{display:'grid',gap:4}},small('项目内 Markdown 文件路径'),h('input',{style:field,value:planPath,disabled:busy,onChange:e=>{setPlanPath(e.target.value);setPlanPreview(null)},placeholder:'例如 AIPlan/方案.md'})),actions(btn('查看方案',inspectPlan,dirty||!planPath.trim()||!!entry.document)),entry.document?small('本阶段已有结果，不能覆盖。'):null,planPreview?el('div',card,small(planPreview.path),pre(planPreview.text),actions(btn('确认采纳此方案',selectPlan))):null,planNotice?h('p',{role:'status'},planNotice):null):null;
  const labels={implementation:'快速执行 · 按方案实现',acceptance:'快速执行 · 验收改动',commit:'快速执行 · 提交改动'},execute=active.capability==='plan'?sendRequirement:quickExecute,execLabel=active.capability==='plan'?'快速执行 · 生成方案':labels[active.capability];
- const footer=el('div',{display:'grid',gap:12,position:'sticky',bottom:0,background:color('bg-base'),borderTop:edge,padding:'12px 0 4px'},actions(execLabel&&entry.model!=='local:template'?h('button',{type:'button',disabled:busy||!sessionId||dirty||requirementDirty||quickPending||sendUncertain||(active.capability==='plan'&&!requirement.trim()),onClick:execute,style:{font:'inherit',fontSize:13,fontWeight:600,padding:'8px 16px',borderRadius:8,cursor:'pointer',border:'1px solid var(--dsw-alias-state-business-primary)',background:'var(--dsw-alias-state-business-primary)',color:'var(--dsw-alias-bg-base)'}},execLabel):null,active.capability==='commit'&&entry.model!=='local:template'?btn('推送到远程',pushChanges,!sessionId||sendUncertain||quickPending):null,sendUncertain?btn('已核对会话',()=>{setSendUncertain(false);setPlanNotice('请仅在确认会话未收到后重新发送。');setError('请仅在确认会话未收到指令后重新发送。')}):null),small('阶段配置、需求和已完成的会话结果自动保存；保存未确认时请重新读取并核对。'));
+ const footer=el('div',{display:'grid',gap:12,position:'sticky',bottom:0,background:color('bg-base'),borderTop:edge,padding:'12px 0 4px'},actions(execLabel&&entry.model!=='local:template'?h('button',{type:'button',disabled:busy||!sessionId||dirty||requirementDirty||quickPending||sendUncertain||(active.capability==='plan'&&!requirement.trim()),onClick:execute,style:{font:'inherit',fontSize:13,fontWeight:600,padding:'8px 16px',borderRadius:8,cursor:'pointer',border:'1px solid var(--dsw-alias-state-business-primary)',background:'var(--dsw-alias-state-business-primary)',color:'var(--dsw-alias-bg-base)'}},execLabel):null,active.capability==='commit'&&entry.model!=='local:template'?btn('推送到远程',pushChanges,!sessionId||sendUncertain||quickPending):null,active.capability==='plan'?h('label',{style:{...field,width:'auto',cursor:busy?'default':'pointer'}},'导入已有方案',h('input',{type:'file',accept:'.md,.markdown,.txt',style:{display:'none'},disabled:busy||dirty||requirementDirty||!!entry.document,onChange:e=>{importPlan(e.target.files?.[0]);e.target.value=''}})):null,sendUncertain?btn('已核对会话',()=>{setSendUncertain(false);setPlanNotice('请仅在确认会话未收到后重新发送。');setError('请仅在确认会话未收到指令后重新发送。')}):null),small('阶段配置、需求和已完成的会话结果自动保存；保存未确认时请重新读取并核对。'));
  const preview=showPlan&&planDoc?h('div',{style:{position:'fixed',inset:0,zIndex:1001,background:'rgba(0,0,0,.5)',display:'flex',alignItems:'center',justifyContent:'center',padding:24},onClick:()=>setShowPlan(false)},h('section',{role:'dialog','aria-modal':'true','aria-label':'执行方案',onClick:e=>e.stopPropagation(),style:{width:'min(900px,100%)',maxHeight:'85vh',background:color('bg-base'),color:fg,border:edge,borderRadius:12,padding:20,display:'flex',flexDirection:'column',gap:12}},el('div',{...flow,justifyContent:'space-between'},h('strong',null,'执行方案'),h('button',{type:'button',onClick:()=>setShowPlan(false)},'关闭')),planDoc.path?small('文件：'+planDoc.path):small('方案仅保存在工作流中，尚未归档文件。'),h('pre',{style:{whiteSpace:'pre-wrap',overflowWrap:'anywhere',overflow:'auto',margin:0,font:'inherit',fontSize:13}},planDoc.rendered))):null;
  return el('section',{color:fg,padding:'16px clamp(16px,3vw,40px)',display:'flex',flexDirection:'column',gap:16,flex:1,minHeight:0},h('style',null,css),title,el('div',{display:'flex',gap:16,flex:1,minHeight:0},rail,el('div',{flex:1,minWidth:0,minHeight:0,overflow:'auto',display:'grid',gap:16,alignContent:'start'},notices,settings,result,requirementCard,footer),el('div',{flex:3,minWidth:0,minHeight:0,display:'flex',flexDirection:'column'},sessionId?h(EmbeddedStageConversation,{ctx,sessionId,SessionProvider,renderSlot}):h('div',{role:sessionError?'alert':'status',style:{flex:1,minHeight:0,display:'flex',alignItems:'center',justifyContent:'center',border:'1px dashed '+color('border-l1'),borderRadius:12,color:soft,padding:16,textAlign:'center'}},sessionError?h(React.Fragment,null,'阶段会话准备失败：'+sessionError,' ',btn('重试连接',()=>setRetrySession(value=>value+1))):entry.model==='local:template'?'本地模式不创建会话：请在左侧选择并保存 DSH 模型':'正在准备阶段会话…'))),confirmDialog,preview);
 }
@@ -652,15 +631,15 @@ ctx.effect(()=>ctx.locale.register(ns,'en',{entry:'Development workbench',back:'
 ctx.effect(()=>ctx.locale.register(ns,'zh',{entry:'研发工作台',back:'返回会话'}));
 const t=ctx.locale.bind(ns);
 const control={display:'inline-flex',gap:6,alignItems:'center',background:'transparent',color:'var(--dsw-alias-label-secondary)',border:'none',cursor:'pointer',padding:'6px 8px',font:'inherit',fontSize:12,borderRadius:6};
-const Icon=()=>h('svg',{width:18,height:18,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor',strokeWidth:1.8,'aria-hidden':true},h('path',{d:'M7 5h9a4 4 0 0 1 0 8H9a3 3 0 0 0 0 6h7'}),h('rect',{x:3,y:2,width:6,height:6,rx:1.5,fill:'var(--dsw-alias-bg-base)'}),h('rect',{x:15,y:16,width:6,height:6,rx:1.5,fill:'var(--dsw-alias-bg-base)'}));
+const Icon=({size=16}={})=>h('svg',{width:size,height:size,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor',strokeWidth:1.8,'aria-hidden':true},h('path',{d:'M7 5h9a4 4 0 0 1 0 8H9a3 3 0 0 0 0 6h7'}),h('rect',{x:3,y:2,width:6,height:6,rx:1.5,fill:'var(--dsw-alias-bg-base)'}),h('rect',{x:15,y:16,width:6,height:6,rx:1.5,fill:'var(--dsw-alias-bg-base)'}));
 let target=null;const listeners=new Set();
 const navigationTarget=()=>target,consumeNavigation=()=>{target=null},subscribeNavigation=fn=>{listeners.add(fn);return()=>listeners.delete(fn)};
 function navigate(dir,id){target={dir,id,nonce:Date.now()};for(const fn of listeners)fn();ctx.layout.selectPanel(panel);return true}
-function Entry({wide,useWorkspaces}){return h(WorkbenchEntry,{wide,ctx,panel,Icon,control,t,navigate,useWorkspaces})}
+function Entry({size}){return h(WorkbenchEntry,{size,Icon})}
 function Page({useWorkspaces,useRemoteAccess,renderFactorySlot,SessionProvider,renderSlot}){const [navigationLocked,setNavigationLocked]=React.useState(false);const ws=useWorkspaces(s=>s);const allowPick=useRemoteAccess('directoryPicker/pick');const allowRegister=useRemoteAccess('workspace/create');const allowOpenPath=useRemoteAccess('desktopFiles/open');return h('div',{className:'workbench-ui',style:{display:'flex',flexDirection:'column',height:'100%',width:'100%',minWidth:0,minHeight:0,background:'var(--dsw-alias-bg-base)'}},h('style',null,'.workbench-ui button:not([role="switch"]):not(.workbench-native-chat *){font:inherit;font-size:13px;font-weight:600;border-radius:8px;border:1px solid var(--dsw-alias-state-business-primary)!important;background:var(--dsw-alias-state-business-primary)!important;color:var(--dsw-alias-bg-base)!important;transition:filter .12s,opacity .12s;cursor:pointer}.workbench-ui button:not([role="switch"]):not(.workbench-native-chat *):hover:not(:disabled){filter:brightness(.9)}.workbench-ui button:not([role="switch"]):not(.workbench-native-chat *):active:not(:disabled){filter:brightness(.78)}.workbench-ui button:not(.workbench-native-chat *):disabled{opacity:.5;cursor:not-allowed}.workbench-ui button.wb-rail[aria-current="step"]{background:var(--dsw-alias-bg-layer-2)!important;color:var(--dsw-alias-label-primary)!important;border:2px solid var(--dsw-alias-state-business-primary)!important;box-shadow:inset 4px 0 0 var(--dsw-alias-state-business-primary)}.workbench-ui button.wb-rail[aria-current="step"] span{color:var(--dsw-alias-label-primary)!important}.workbench-ui button.wb-rail:not([aria-current]) span{color:var(--dsw-alias-bg-base)!important}'),h('div',{style:{flex:'none',padding:'4px 12px',borderBottom:'1px solid var(--dsw-alias-border-l1)'}},h('button',{type:'button',style:control,disabled:navigationLocked,title:navigationLocked?'请先保存并返回工作流列表':'返回会话',onClick:()=>ctx.layout.selectPanel(null)},'‹ ',t('back'))),h('div',{style:{flex:1,minHeight:0,overflow:'auto'}},h(ProjectPanel,{ctx,ws,allowPick,allowRegister,allowOpenPath,renderFactorySlot,SessionProvider,renderSlot,navigationTarget,consumeNavigation,subscribeNavigation,navigate,onNavigationLock:setNavigationLocked})))}
 ctx.slots.inject('main',()=>ctx.slots.register({name:'main',key:panel,children:{'workbench.stage.conversation':{kind:'single',scope:'session',inject:{openWorkspace:(workspaceId,adopt)=>ctx.uiWorkspace.openWorkspace(workspaceId,adopt)}}}},Page));
 ctx.slots.inject('workbench.stage.conversation',()=>ctx.slots.register({name:'workbench.stage.conversation'},StageConversationPanel));
-ctx.slots.inject('sidebar.footer.action',()=>ctx.slots.register({name:'sidebar.footer.action',id:panel,order:12,label:()=>t('entry')},Entry));
+ctx.slots.inject('sidebar.panellist',()=>ctx.slots.register({name:'sidebar.panellist',id:panel,order:2,label:()=>t('entry')},Entry));
 
 
 }};}});
