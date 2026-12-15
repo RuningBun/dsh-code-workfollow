@@ -78,40 +78,10 @@ function WorkflowHome({ctx,project,onOpen}){
  h('div',{style:{display:'grid',gap:10}},busy?h('div',{role:'status'},'正在读取工作流…'):items.length===0?h('p',{},'暂无工作流，请输入名称新建。'):items.map(w=>h('article',{key:w.id,style:{border:edge,borderRadius:10,padding:14,display:'flex',gap:12,alignItems:'center',flexWrap:'wrap'}},h('div',{style:{flex:'1 1 260px',minWidth:0}},h('strong',{},w.name),h('div',{style:{color:v('label-secondary'),fontSize:12}},'阶段：'+(['方案分析','代码实现','代码验收','代码提交'][w.stage]??'未知')+' · 状态：'+({'ready':'可执行','review':'待审阅','approved':'已批准','locked':'未解锁'}[w.status]??'未知')+' · 保存：'+new Date(w.updatedAt).toLocaleString())),btn('打开',()=>run(async()=>{const r=await projectAPI(ctx,'history/load',project.dir,{id:w.id});validateWorkflowState(r.state);(window.dispatchEvent(new Event('workbench-workflows-changed')),onOpen(r))})),btn('删除',async()=>{const ok=await confirm({title:'删除工作流',message:'确定删除工作流“'+w.name+'”？\n\n此操作不可撤销。正在运行的会话会先被停止，然后删除该工作流创建的全部 DSH 会话；已归档的文档不受影响。',confirmLabel:'删除'});if(!ok)return;run(async()=>{const r=await projectAPI(ctx,'history/delete',project.dir,{id:w.id,revision:w.revision});try{const k='dev-workbench.last-workflow.v1:'+project.dir;if(localStorage.getItem(k)===w.id)localStorage.removeItem(k)}catch{}setItems(items=>items.filter(item=>item.id!==w.id));window.dispatchEvent(new Event('workbench-workflows-changed'));const warnings=[];if(r?.sessionArchiveFailed?.length)warnings.push('有 '+r.sessionArchiveFailed.length+' 个会话未能归档');if(r?.attemptCleanupFailed?.length)warnings.push('有 '+r.attemptCleanupFailed.length+' 条阶段绑定未能清理');if(warnings.length)setError('工作流已删除，但'+warnings.join('，')+'。请检查后手动处理。')})})))));
 }
 
-// Floating tree toggled ONLY by the workbench entry; it never auto-closes on
-// outside clicks or on navigation, so it stays put until the entry is clicked again.
-function WorkbenchEntry({wide,ctx,panel,Icon,control,t,navigate,useWorkspaces}){
- const [open,setOpen]=React.useState(false),[expanded,setExpanded]=React.useState(null),[rows,setRows]=React.useState({});
- const data=useWorkspaces(s=>s);
- const items=data?.items??[];
- async function load(w){
-  setRows(r=>({...r,[w.path]:{loading:true}}));
-  try{const info=await projectAPI(ctx,'inspect',w.path);if(!info.initialized){setRows(r=>({...r,[w.path]:{uninitialized:true}}));return}const list=await projectAPI(ctx,'history/list',info.dir,{});setRows(r=>({...r,[w.path]:{items:list.items??[],errors:list.errors??[]}}))}
-  catch(e){setRows(r=>({...r,[w.path]:{error:e.message||'读取失败'}}))}
- }
- // On workflow create/delete, reload the expanded workspace in place so a deleted
- // entry disappears without collapsing the tree.
- React.useEffect(()=>{if(!open||!expanded)return;const refresh=()=>{const w=items.find(x=>x.path===expanded);if(w)load(w)};window.addEventListener('workbench-workflows-changed',refresh);return()=>window.removeEventListener('workbench-workflows-changed',refresh)},[open,expanded,items,ctx]);
- function toggle(w){if(expanded===w.path){setExpanded(null);return}setExpanded(w.path);load(w)}
- function choose(dir,id){navigate(dir,id)}
- const button={...control,width:'100%',textAlign:'left',justifyContent:'flex-start',overflowWrap:'anywhere'};
- const listAction={...button,borderTop:'1px solid var(--dsw-alias-border-l1)',marginTop:6,paddingTop:8,color:'var(--dsw-alias-label-secondary)',fontSize:12};
- return h('div',{style:{position:'relative'}},
-  h('button',{type:'button',style:control,title:t('entry'),'aria-label':t('entry'),'aria-expanded':open,onClick:()=>setOpen(v=>!v)},h(Icon),wide?h('span',null,t('entry')):null),
-  open?h('div',{style:{position:'absolute',bottom:'100%',left:0,width:300,maxHeight:'min(70vh,560px)',overflow:'auto',zIndex:1000,background:'var(--dsw-alias-bg-layer-1)',color:'var(--dsw-alias-label-primary)',border:'1px solid var(--dsw-alias-border-l2)',borderRadius:8,padding:8,boxShadow:'0 8px 24px rgba(0,0,0,.25)'}},
-   h('strong',null,'研发工作台'),
-   h('button',{type:'button',style:button,onClick:()=>ctx.layout.selectPanel(panel)},'打开工作台'),
-   items.length?items.map(w=>h('div',{key:w.workspaceId??w.path},
-    h('button',{type:'button',style:button,'aria-expanded':expanded===w.path,title:w.path,onClick:()=>toggle(w)},(expanded===w.path?'▾ ':'▸ ')+(w.title||w.name||w.path)),
-    expanded===w.path?h('div',{style:{paddingLeft:16}},
-     rows[w.path]?.loading?'正在读取…'
-     :rows[w.path]?.uninitialized?h('button',{type:'button',style:button,onClick:()=>choose(w.path,null)},'未初始化 · 打开项目')
-     :rows[w.path]?.error?h('div',{role:'alert'},rows[w.path].error)
-     :h(React.Fragment,null,
-      (rows[w.path]?.items??[]).map(it=>h('button',{type:'button',key:it.id,style:button,onClick:()=>choose(w.path,it.id)},it.name)),
-      rows[w.path]?.errors?.length?h('div',{role:'alert'},'部分工作流读取失败'):null,
-      rows[w.path]?.items?.length?null:h('div',null,'暂无工作流'),
-      h('button',{type:'button',style:listAction,onClick:()=>choose(w.path,null)},'≡ 打开工作流列表'))):null)):h('div',null,'暂无历史工作区')):null);
+// Global panel-list icon for the workbench entry. The sidebar owns the row
+// button and resolves the label from the registration metadata.
+function WorkbenchEntry({size,Icon}){
+ return h(Icon,{size:size??16});
 }
 
 async function projectAPI(ctx,op,dir,input){const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),op==='run'?180000:20000);try{const result=await ctx.connection.rpc.call('/api','localDevWorkbench/project',{op,dir,input},controller.signal);if(!result.ok)throw Error(result.error?.message||'DSH 工作台服务未就绪，请重新打开面板。');return result.value}catch(e){if(controller.signal.aborted)throw Error('等待 DSH 响应超时，请重试。');throw e}finally{clearTimeout(timer)}}
@@ -476,15 +446,15 @@ ctx.effect(()=>ctx.locale.register(ns,'en',{entry:'Development workbench',back:'
 ctx.effect(()=>ctx.locale.register(ns,'zh',{entry:'研发工作台',back:'返回会话'}));
 const t=ctx.locale.bind(ns);
 const control={display:'inline-flex',gap:6,alignItems:'center',background:'transparent',color:'var(--dsw-alias-label-secondary)',border:'none',cursor:'pointer',padding:'6px 8px',font:'inherit',fontSize:12,borderRadius:6};
-const Icon=()=>h('svg',{width:18,height:18,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor',strokeWidth:1.8,'aria-hidden':true},h('path',{d:'M7 5h9a4 4 0 0 1 0 8H9a3 3 0 0 0 0 6h7'}),h('rect',{x:3,y:2,width:6,height:6,rx:1.5,fill:'var(--dsw-alias-bg-base)'}),h('rect',{x:15,y:16,width:6,height:6,rx:1.5,fill:'var(--dsw-alias-bg-base)'}));
+const Icon=({size=16}={})=>h('svg',{width:size,height:size,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor',strokeWidth:1.8,'aria-hidden':true},h('path',{d:'M7 5h9a4 4 0 0 1 0 8H9a3 3 0 0 0 0 6h7'}),h('rect',{x:3,y:2,width:6,height:6,rx:1.5,fill:'var(--dsw-alias-bg-base)'}),h('rect',{x:15,y:16,width:6,height:6,rx:1.5,fill:'var(--dsw-alias-bg-base)'}));
 let target=null;const listeners=new Set();
 const navigationTarget=()=>target,consumeNavigation=()=>{target=null},subscribeNavigation=fn=>{listeners.add(fn);return()=>listeners.delete(fn)};
 function navigate(dir,id){target={dir,id,nonce:Date.now()};for(const fn of listeners)fn();ctx.layout.selectPanel(panel);return true}
-function Entry({wide,useWorkspaces}){return h(WorkbenchEntry,{wide,ctx,panel,Icon,control,t,navigate,useWorkspaces})}
+function Entry({size}){return h(WorkbenchEntry,{size,Icon})}
 function Page({useWorkspaces,useRemoteAccess,renderFactorySlot,SessionProvider,renderSlot}){const [navigationLocked,setNavigationLocked]=React.useState(false);const ws=useWorkspaces(s=>s);const allowPick=useRemoteAccess('directoryPicker/pick');const allowRegister=useRemoteAccess('workspace/create');const allowOpenPath=useRemoteAccess('session/openWorkspacePath');return h('div',{className:'workbench-ui',style:{display:'flex',flexDirection:'column',height:'100%',width:'100%',minWidth:0,minHeight:0,background:'var(--dsw-alias-bg-base)'}},h('style',null,'.workbench-ui button:not([role="switch"]):not(.workbench-native-chat *){font:inherit;font-size:13px;font-weight:600;border-radius:8px;border:1px solid var(--dsw-alias-state-business-primary)!important;background:var(--dsw-alias-state-business-primary)!important;color:var(--dsw-alias-bg-base)!important;transition:filter .12s,opacity .12s;cursor:pointer}.workbench-ui button:not([role="switch"]):not(.workbench-native-chat *):hover:not(:disabled){filter:brightness(.9)}.workbench-ui button:not([role="switch"]):not(.workbench-native-chat *):active:not(:disabled){filter:brightness(.78)}.workbench-ui button:not(.workbench-native-chat *):disabled{opacity:.5;cursor:not-allowed}.workbench-ui button.wb-rail[aria-current="step"]{background:var(--dsw-alias-bg-layer-2)!important;color:var(--dsw-alias-label-primary)!important;border:2px solid var(--dsw-alias-state-business-primary)!important;box-shadow:inset 4px 0 0 var(--dsw-alias-state-business-primary)}.workbench-ui button.wb-rail[aria-current="step"] span{color:var(--dsw-alias-label-primary)!important}.workbench-ui button.wb-rail:not([aria-current]) span{color:var(--dsw-alias-bg-base)!important}'),h('div',{style:{flex:'none',padding:'4px 12px',borderBottom:'1px solid var(--dsw-alias-border-l1)'}},h('button',{type:'button',style:control,disabled:navigationLocked,title:navigationLocked?'请先保存并返回工作流列表':'返回会话',onClick:()=>ctx.layout.selectPanel(null)},'‹ ',t('back'))),h('div',{style:{flex:1,minHeight:0,overflow:'auto'}},h(ProjectPanel,{ctx,ws,allowPick,allowRegister,allowOpenPath,renderFactorySlot,SessionProvider,renderSlot,navigationTarget,consumeNavigation,subscribeNavigation,navigate,onNavigationLock:setNavigationLocked})))}
 ctx.slots.inject('main',()=>ctx.slots.register({name:'main',key:panel,children:{'workbench.stage.conversation':{kind:'single',scope:'session',inject:{openWorkspace:(workspaceId,adopt)=>ctx.uiWorkspace.openWorkspace(workspaceId,adopt)}}}},Page));
 ctx.slots.inject('workbench.stage.conversation',()=>ctx.slots.register({name:'workbench.stage.conversation'},StageConversationPanel));
-ctx.slots.inject('sidebar.footer.action',()=>ctx.slots.register({name:'sidebar.footer.action',id:panel,order:12,label:()=>t('entry')},Entry));
+ctx.slots.inject('sidebar.panellist',()=>ctx.slots.register({name:'sidebar.panellist',id:panel,order:2,label:()=>t('entry')},Entry));
 
 
 }};}});
