@@ -1,5 +1,6 @@
 // Workflow state owns a resolved flow snapshot; array positions never identify sessions.
 import { isStageCapability } from './workflow-definitions.js';
+import { validStageModel } from './stage-settings.js';
 const ID = /^[a-z][a-z0-9-]{0,63}$/;
 const STATUSES = new Set(['ready', 'running', 'review', 'approved', 'failed']);
 const isPlain = value => value !== null && typeof value === 'object' && !Array.isArray(value) && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
@@ -60,7 +61,7 @@ export function createWorkflowState(flow) {
     definitions.add(stage.id);
     return { instanceId:stage.instanceId, stageId:stage.id, name:stage.name, rules:stage.rules, capability:stage.capability, artifact:stage.artifact };
   });
-  const entries = Object.fromEntries(stages.map(stage => [stage.instanceId, { status:'ready', document:null, sessionId:null, model:'local:template', artifactDir:null }]));
+  const entries = Object.fromEntries(stages.map(stage => [stage.instanceId, { status:'ready', document:null, sessionId:null }]));
   return { version:2, flow:{ id:flow.id, name:flow.name, revision:flow.revision, stages }, currentStageId:stages[0].instanceId, entries };
 }
 
@@ -77,8 +78,10 @@ export function validateDynamicWorkflowState(state) {
   if (!ids.includes(state.currentStageId) || Object.keys(state.entries).length !== ids.length || ids.some(id => !Object.hasOwn(state.entries, id))) throw Error('工作流阶段实例不匹配。');
   for (const id of ids) {
     const entry = state.entries[id];
-    if (!isPlain(entry) || !STATUSES.has(entry.status) || !(entry.document === null || (isPlain(entry.document) && typeof entry.document.rendered === 'string' && (entry.document.path === null || typeof entry.document.path === 'string'))) || !(entry.sessionId === null || (typeof entry.sessionId === 'string' && UUID.test(entry.sessionId))) || typeof entry.model !== 'string' || !entry.model.trim() || !(entry.artifactDir === null || typeof entry.artifactDir === 'string') || (entry.requirement!==undefined&&(typeof entry.requirement!=='string'||new TextEncoder().encode(entry.requirement).length>524288||entry.requirement.includes('\0')))) throw Error('工作流阶段状态无效。');
-    if(entry.model.length>256||(entry.model!=='local:template'&&(!/^[^:\s\0]+:[^\s\0]+$/u.test(entry.model))))throw Error('工作流阶段模型格式无效。');
+    if (!isPlain(entry) || !STATUSES.has(entry.status) || !(entry.document === null || (isPlain(entry.document) && typeof entry.document.rendered === 'string' && (entry.document.path === null || typeof entry.document.path === 'string'))) || !(entry.sessionId === null || (typeof entry.sessionId === 'string' && UUID.test(entry.sessionId))) || (entry.requirement!==undefined&&(typeof entry.requirement!=='string'||new TextEncoder().encode(entry.requirement).length>524288||entry.requirement.includes('\0')))) throw Error('工作流阶段状态无效。');
+    // model/artifactDir are optional overrides. Missing means "use project default".
+    if (entry.model !== undefined && !validStageModel(entry.model)) throw Error('工作流阶段模型格式无效。');
+    if (entry.artifactDir !== undefined && !(entry.artifactDir === null || typeof entry.artifactDir === 'string')) throw Error('工作流阶段状态无效。');
     if(entry.changes!==undefined){
       const c=entry.changes,stage=candidate.flow.stages.find(item=>item.instanceId===id);
       if(stage.capability!=='implementation'||!isPlain(c)||typeof c.sessionId!=='string'||!UUID.test(c.sessionId)||!Array.isArray(c.files)||typeof c.truncated!=='boolean'||!Number.isSafeInteger(c.added)||c.added<0||!Number.isSafeInteger(c.deleted)||c.deleted<0)throw Error('实现阶段变更清单无效。');

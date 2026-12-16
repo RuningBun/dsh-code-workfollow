@@ -27,7 +27,7 @@ test('捕获完成正文、去重、无结果与空变更',async t=>{
  const result=concurrent.find(x=>x.ok);assert.equal(result.value.status,'captured');assert.equal(result.value.record.state.entries[stage].document.rendered,'实现结果');assert.equal(result.value.record.state.entries[stage].changes.truncated,true);
  assert.equal((await invoke('session/capture-result',input)).ok,false);
  const again=await invoke('session/capture-result',{...input,revision:result.value.record.revision});assert.equal(again.value.status,'already-captured');
- events[0].data.message.content[0].text='不同结果';assert.equal((await invoke('session/capture-result',{...input,revision:result.value.record.revision})).ok,false);
+ events[0].data.message.content[0].text='不同结果';const settled=await invoke('session/capture-result',{...input,revision:result.value.record.revision});assert.equal(settled.ok,true);assert.equal(settled.value.status,'already-captured');assert.equal(settled.value.record.state.entries[stage].document.rendered,'实现结果');
 });
 
 test('动态方案识别描述性标题并跳过普通确认',async t=>{

@@ -4,6 +4,7 @@ import {constants} from 'node:fs';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {acquireLock,releaseLock} from './lock.js';
+import {parseDynamicProjectConfig} from './project-store.js';
 
 const ID=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const STAGE_ID=/^[a-z][a-z0-9-]{0,63}$/;
@@ -21,7 +22,7 @@ async function project(dir){
  const root=path.resolve(dir),base=path.parse(root).root;if(root===base)fail('Invalid project path');
  let p=base;for(const part of path.relative(base,root).split(path.sep)){p=path.join(p,part);await safeDir(p)}
  for(const part of ['.dsh','work-follow']){p=path.join(p,part);await safeDir(p)}
- const cfg=JSON.parse(await readSafe(path.join(p,'workfollow.json'),8192));if(!exact(cfg,['version'])||cfg.version!==3)fail('Project configuration is unsupported');return p;
+ parseDynamicProjectConfig(await readSafe(path.join(p,'workfollow.json'),8192));return p;
 }
 async function readSafe(p,limit=16384){
  await safeDir(path.dirname(p));const a=await stat(p);if(!a||!a.isFile()||a.isSymbolicLink()||a.nlink!==1||a.size>limit)fail('Unsafe or missing file: '+path.basename(p));
@@ -33,9 +34,15 @@ async function readSafe(p,limit=16384){
  }finally{await h.close()}
 }
 function validIdentity(x){if(!uuid(x.workflowId)||!(Number.isInteger(x.stage)&&x.stage>=0&&x.stage<=3)&&!(typeof x.stage==='string'&&STAGE_ID.test(x.stage)))fail('Invalid workflow or stage');}
+function recordKeysOK(x){
+ if(!object(x))return false;
+ const optional=['baseline','quick','contextHash'];
+ if(!keys.every(key=>Object.hasOwn(x,key)))return false;
+ return Object.keys(x).every(key=>keys.includes(key)||optional.includes(key));
+}
 function validRecord(x){
  if(x?.quick&&(x.version!==2||x.status!=='started'))fail('Invalid quick execution record');
- if(!(exact(x,keys)||exact(x,[...keys,'baseline'])||exact(x,[...keys,'quick'])||exact(x,[...keys,'baseline','quick']))||(x.version===2&&x.status==='started'&&!Number.isSafeInteger(x.baseline))||(x.baseline!==undefined&&(!Number.isSafeInteger(x.baseline)||x.baseline<0))||(x.quick!==undefined&&(!exact(x.quick,quickKeys)||!uuid(x.quick.requestId)||!['reserved','sent','finished','failed'].includes(x.quick.state)||!Number.isSafeInteger(x.quick.baseline)||x.quick.baseline<0))||!(x.version===1&&Number.isInteger(x.stage)&&x.stage>=0&&x.stage<=3||x.version===2&&typeof x.stage==='string'&&STAGE_ID.test(x.stage))||!uuid(x.workflowId)||typeof x.phase!=='string'||!x.phase.trim()||x.phase!==x.phase.trim()||Buffer.byteLength(x.phase)>128||x.phase.includes('\0')||!uuid(x.sessionId)||!uuid(x.requestId)||!Object.hasOwn(transitions,x.status)||!Number.isSafeInteger(x.revision)||x.revision<1)fail('Invalid attempt record');return x;
+ if(!recordKeysOK(x)||(x.version===2&&x.status==='started'&&!Number.isSafeInteger(x.baseline))||(x.baseline!==undefined&&(!Number.isSafeInteger(x.baseline)||x.baseline<0))||(x.quick!==undefined&&(!exact(x.quick,quickKeys)||!uuid(x.quick.requestId)||!['reserved','sent','finished','failed'].includes(x.quick.state)||!Number.isSafeInteger(x.quick.baseline)||x.quick.baseline<0))||!(x.version===1&&Number.isInteger(x.stage)&&x.stage>=0&&x.stage<=3||x.version===2&&typeof x.stage==='string'&&STAGE_ID.test(x.stage))||!uuid(x.workflowId)||typeof x.phase!=='string'||!x.phase.trim()||x.phase!==x.phase.trim()||Buffer.byteLength(x.phase)>128||x.phase.includes('\0')||!uuid(x.sessionId)||!uuid(x.requestId)||!Object.hasOwn(transitions,x.status)||!Number.isSafeInteger(x.revision)||x.revision<1||(x.contextHash!==undefined&&(x.version!==2||typeof x.contextHash!=='string'||!/^[0-9a-f]{64}$/.test(x.contextHash))))fail('Invalid attempt record');return x;
 }
 async function folder(meta,create){const p=path.join(meta,'stage-attempts');if(!await stat(p)){if(!create)return null;try{await fs.mkdir(p,{mode:0o700})}catch(e){if(e.code!=='EEXIST')throw e}}await safeDir(p);return p}
 async function load(file,identity){let value;if(!await stat(file)){const e=new Error('Attempt not found');e.code='ATTEMPT_NOT_FOUND';throw e}try{value=validRecord(JSON.parse(await readSafe(file)))}catch(e){throw new Error('Cannot read attempt: '+e.message)}if(value.workflowId!==identity.workflowId||value.stage!==identity.stage)fail('Attempt identity mismatch');return value}
@@ -43,7 +50,7 @@ async function exclusive(file,data){const h=await fs.open(file,'wx',0o600);try{a
 
 // Operations serialize with history-store's cross-process lock. A stale lock requires manual inspection.
 export async function stageAttemptOp(dir,op,input={}){
- if(!['create','load','transition','restart','delete','reserveQuick','settleQuick'].includes(op)||!object(input))fail('Invalid operation');
+ if(!['create','load','transition','restart','delete','reserveQuick','settleQuick','setContext'].includes(op)||!object(input))fail('Invalid operation');
  validIdentity(input);const meta=await project(dir),lock=path.join(meta,'.workflows.lock');
  await acquireLock(lock);
  try{
@@ -57,6 +64,16 @@ export async function stageAttemptOp(dir,op,input={}){
    if(!exact(input,['workflowId','stage']))fail('Invalid delete input');
    if(!await stat(file))return {deleted:false};
     const record=await load(file,input);if(record.quick&&['reserved','sent'].includes(record.quick.state))fail('Quick execution is unresolved; verify session before deleting binding');await safeDir(dir);await fs.unlink(file);return {deleted:true};
+  }
+  if(op==='setContext'){
+   if(!exact(input,['workflowId','stage','revision','contextHash'])||!Number.isSafeInteger(input.revision)||input.revision<1||typeof input.contextHash!=='string'||!/^[0-9a-f]{64}$/.test(input.contextHash))fail('Invalid context update');
+   const raw=await readSafe(file),old=validRecord(JSON.parse(raw));if(old.workflowId!==input.workflowId||old.stage!==input.stage)fail('Attempt identity mismatch');
+   if(old.version!==2||old.status!=='started')fail('Only a started dynamic attempt can record context');
+   if(old.revision!==input.revision)fail('Attempt revision conflict');if(old.revision===Number.MAX_SAFE_INTEGER)fail('Revision overflow');
+   if(old.contextHash===input.contextHash)return old;
+   const next=validRecord({...old,revision:old.revision+1,contextHash:input.contextHash}),tmp=path.join(dir,'.attempt-'+randomUUID()+'.tmp');
+   try{await exclusive(tmp,next);if(await readSafe(file)!==raw)fail('Attempt revision conflict');await safeDir(dir);await fs.rename(tmp,file);return next}
+   finally{await fs.unlink(tmp).catch(e=>{if(e.code!=='ENOENT')throw e})}
   }
   if(op==='reserveQuick'||op==='settleQuick'){
    const raw=await readSafe(file),old=validRecord(JSON.parse(raw));

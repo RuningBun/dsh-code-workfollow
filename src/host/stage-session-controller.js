@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { buildStageSessionPrompt, buildStageContext } from '../shared/stage-session.js';
 
@@ -29,6 +29,18 @@ export function createStageSessionController({ sessionController, agents, attemp
     pending.catch(() => {});
     try { return await pending; }
     catch (error) { if(error?.code==='ATTEMPT_NOT_FOUND')return null; throw error; }
+  }
+
+  const SAFETY_NOTICE='\n\n【安全约束】未经用户明确授权，不得执行 Git 提交或推送；遵守宿主权限和审批，不得绕过。';
+  // The digest covers exactly what the stage session needs to know: stage rules,
+  // current workflow artifacts and archive location. Inline UUID/timestamps are excluded.
+  function injectedContextText(context,artifactDir,documentPath){
+    return context
+      + (typeof artifactDir==='string'&&artifactDir?'\n\n【本阶段产物归档根目录（相对项目根目录）】'+artifactDir:'')
+      + (typeof documentPath==='string'&&documentPath?'\n\n【本阶段原始方案文件】\n原始方案文件：'+documentPath+'\n修改、补充或同步方案时，必须直接更新这个原文件并保持同一路径，把完整最新方案写回原文件；不要新建、改名或另存副本，也不要只在对话中给出修改而不写回。完成后回读确认。':'');
+  }
+  function contextDigest(context,artifactDir,documentPath){
+    return createHash('sha256').update(injectedContextText(context,artifactDir,documentPath)).digest('hex');
   }
 
   return {
@@ -240,7 +252,7 @@ export function createStageSessionController({ sessionController, agents, attemp
     // (constraints + prior approved artifacts). inject does not wake the driver,
     // so the user's first chat message is the first turn. Fail-closed: a failed
     // prepare marks the attempt failed and never fabricates a result.
-    async prepare({ workflowId, stage, definition, cwd, rules, documents, model, artifactDir, signal }) {
+    async prepare({ workflowId, stage, definition, cwd, rules, documents, model, artifactDir, documentPath, signal }) {
       if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) throw Error('工作目录必须是绝对路径。');
       if (!model || typeof model.provider !== 'string' || !model.provider.trim() || typeof model.model !== 'string' || !model.model.trim()) throw Error('必须明确选择模型。');
       signal ??= new AbortController().signal;
@@ -250,15 +262,36 @@ export function createStageSessionController({ sessionController, agents, attemp
       if(!workspace)throw Error('项目尚未登记为 DSH 工作区，无法创建分组会话。请先在 DSH 中登记并重新打开项目。');
       // Build and validate context before creating any durable intent or Session.
       const context = buildStageContext({ stage, definition, rules, documents });
+      const contextHash = contextDigest(context, artifactDir, documentPath);
+      const text = injectedContextText(context, artifactDir, documentPath) + SAFETY_NOTICE;
       signal.throwIfAborted();
       const prior = await loadAttempt(cwd, workflowId, stage);
       signal.throwIfAborted();
       if (prior) {
         if(typeof stage==='string'&&prior.status!=='started')throw Error('阶段会话准备状态未确认，请先核对会话，不会自动重试。');
-        // Existing conversations retain their original injected context. Do not
-        // silently claim current prior documents were delivered on a reopen.
         try { await workspace.attachSession(prior.sessionId); } catch { /* best-effort grouping */ }
-        return { sessionId: prior.sessionId, reused: true, status: prior.status, contextRefreshed:false, context:typeof stage==='string'?context:undefined };
+        if(typeof stage!=='string')return { sessionId: prior.sessionId, reused: true, status: prior.status, contextRefreshed:false, context:undefined };
+        if(prior.contextHash===contextHash)return { sessionId: prior.sessionId, reused: true, status: prior.status, contextRefreshed:false, contextCurrent:true, context };
+        // Never interleave a refresh with an unresolved quick request. The client
+        // warns only when the context is known not to be current.
+        if(prior.quick&&['reserved','sent'].includes(prior.quick.state))return { sessionId: prior.sessionId, reused: true, status: prior.status, contextRefreshed:false, contextCurrent:false, context };
+        const reusableAgent=agents.get(prior.sessionId);
+        if(reusableAgent&&typeof reusableAgent.inject==='function'){
+          try{
+            signal.throwIfAborted();
+            await reusableAgent.inject({ id: randomUUID(), role: 'user', content: [{ type: 'text', text: '【工作流阶段上下文已更新】工作流中的前序产物或阶段配置已有更新，请以下列最新上下文为准。\n\n' + text }], source: { kind: 'workbench-stage' } });
+            // Remember what was delivered. If revision bookkeeping races another
+            // writer, a later prepare may inject the same current context again.
+            try { await attemptOp(cwd, 'setContext', { workflowId, stage, revision: prior.revision, contextHash }); } catch { /* best-effort */ }
+            return { sessionId: prior.sessionId, reused: true, status: prior.status, contextRefreshed:true, contextCurrent:true, context };
+          }catch(error){
+            if(signal.aborted)throw error;
+            // The native conversation may still be reconnecting; do not fail the
+            // whole workbench, but report that the context could not be refreshed.
+            return { sessionId: prior.sessionId, reused: true, status: prior.status, contextRefreshed:false, contextCurrent:false, context };
+          }
+        }
+        return { sessionId: prior.sessionId, reused: true, status: prior.status, contextRefreshed:false, contextCurrent:false, context };
       }
       let intent;
       signal.throwIfAborted();
@@ -270,7 +303,7 @@ export function createStageSessionController({ sessionController, agents, attemp
         if(error?.code!=='EEXIST')throw error;
         const existing=await loadAttempt(cwd,workflowId,stage);
         if(!existing||existing.status!=='started')throw Error('阶段会话正在准备或状态未确认，请稍后核对。');
-        return {sessionId:existing.sessionId,reused:true,status:existing.status,contextRefreshed:false,context:typeof stage==='string'?context:undefined};
+        return {sessionId:existing.sessionId,reused:true,status:existing.status,contextRefreshed:false,contextCurrent:existing.contextHash===contextHash,context:typeof stage==='string'?context:undefined};
       }
       const sessionId = intent.sessionId;
       try {
@@ -289,12 +322,12 @@ export function createStageSessionController({ sessionController, agents, attemp
         }
         if (!agent || typeof agent.inject !== 'function') throw Error('会话 Agent 不可用，无法注入阶段约束。');
         signal.throwIfAborted();
-        const text = context + (typeof artifactDir==='string'&&artifactDir?'\n\n【本阶段产物归档根目录（相对项目根目录）】'+artifactDir:'') + '\n\n【安全约束】未经用户明确授权，不得执行 Git 提交或推送；遵守宿主权限和审批，不得绕过。';
         await agent.inject({ id: randomUUID(), role: 'user', content: [{ type: 'text', text }], source: { kind: 'workbench-stage' } });
         const st = await sessionController.state({ sessionId }, signal);
         if(typeof stage==='string'&&(!Number.isSafeInteger(st?.cursor)||st.cursor<0))throw Error('无法确认阶段会话的初始游标。');
-        await attemptOp(cwd, 'transition', { workflowId, stage, revision: intent.revision, status: 'started', baseline: Number.isSafeInteger(st?.cursor) && st.cursor >= 0 ? st.cursor : 0 });
-        return { sessionId, reused: false, status: 'started', contextRefreshed:true, context:typeof stage==='string'?context:undefined };
+        const started=await attemptOp(cwd, 'transition', { workflowId, stage, revision: intent.revision, status: 'started', baseline: Number.isSafeInteger(st?.cursor) && st.cursor >= 0 ? st.cursor : 0 });
+        if(typeof stage==='string'){try { await attemptOp(cwd, 'setContext', { workflowId, stage, revision: started.revision, contextHash }); } catch { /* context is already injected; hash is bookkeeping */ }}
+        return { sessionId, reused: false, status: 'started', contextRefreshed:true, contextCurrent:true, context:typeof stage==='string'?context:undefined };
       } catch (error) {
         try { await attemptOp(cwd, 'transition', { workflowId, stage, revision: intent.revision, status: 'failed' }); } catch { /* preserve uncertainty */ }
         const e = new Error('会话准备失败：' + (error.message || '未知错误') + '。未伪造结果，请先核对已创建的会话和阶段记录。', { cause: error });
@@ -313,6 +346,9 @@ export function createStageSessionController({ sessionController, agents, attemp
       if(typeof stage==='string'&&(!Array.isArray(documents)||!documents.length))throw Error('缺少执行所需的上游产物。');
       const sessionId = attempt.sessionId;
       signal ??= new AbortController().signal;
+      const executionContext=typeof stage==='string'?buildStageContext({ stage, definition, rules, documents }):'';
+      const executionText=injectedContextText(executionContext,artifactDir)+SAFETY_NOTICE;
+      const executionHash=typeof stage==='string'?contextDigest(executionContext,artifactDir):undefined;
       let reservation;
       if(typeof stage==='string'){
         const state=await sessionController.state({sessionId},signal);
@@ -324,7 +360,7 @@ export function createStageSessionController({ sessionController, agents, attemp
       try {
         const agent = agents.get(sessionId);
         if (agent && typeof agent.inject === 'function') {
-          try { await agent.inject({ id: randomUUID(), role: 'user', content: [{ type: 'text', text: buildStageContext({ stage, definition, rules, documents }) + (typeof artifactDir==='string'&&artifactDir?'\n\n【本阶段产物归档根目录（相对项目根目录）】'+artifactDir:'') }], source: { kind: 'workbench-stage' } }); }
+          try { await agent.inject({ id: randomUUID(), role: 'user', content: [{ type: 'text', text: executionText }], source: { kind: 'workbench-stage' } }); }
           catch (error) { if(typeof stage==='string')throw new Error('无法更新阶段上下文，未发送执行指令。',{cause:error}); }
         } else if(typeof stage==='string') throw Error('阶段会话未激活，无法更新上下文；未发送执行指令。');
       } catch(error) {
@@ -334,13 +370,13 @@ export function createStageSessionController({ sessionController, agents, attemp
       }
       const kickoff = {
         implementation: '请基于已提供的方案产物开始实际编码实现：逐项落实方案、真实修改相应文件（不要只给示例或占位）。只做编码实现，不要执行方案中的验收或测试验证。改动内容提炼按工作台统一规范归档到注入上下文给出的本阶段产物目录；完成后明确列出实际改动的文件清单。',
-        acceptance: '请基于已提供的变更文件清单进行验收：对照方案，核对这些改动是否正确、完整，有无遗漏或越界，检查关键边界与回归风险，并给出明确的验收结论。',
-        commit: '我已知晓并授权本次提交。请提交本次改动的文件（以变更文件清单为准）：先核对将要提交的内容并生成提交说明，然后执行本地提交；未经我另行明确要求，不要推送到远程。',
+        acceptance: '请对照已批准方案和代码实现产物，对本次实际改动进行验收：核对是否正确、完整，有无遗漏或越界，检查关键边界与回归风险，并给出明确的验收结论。注入的变更文件清单完整时可用它定位；如果清单缺失或不完整，请直接使用只读 Git 检查（如 git status、git diff，不修改文件）核对本次范围内的实际改动，不得把无关的既有改动归入本次验收。',
+        commit: '我已知晓并授权本次本地提交。请先根据工作区实际改动核对授权范围：注入的变更文件清单完整时以其为基础；如果清单缺失或不完整，请直接检查 git status、git diff，并结合已批准方案和实现产物辨别本次改动，绝不能把无关的既有改动一并提交。核对后生成提交说明并仅提交本次授权范围；未经另行明确要求不要推送，不要跳过 hooks 或修改无关配置。',
       }[capability];
       const requestId = reservation?.quick.requestId??randomUUID();
       const accepted = await sessionController.prompt({ sessionId, requestId, mode: 'queue', content: [{ type: 'text', text: kickoff }] }, signal);
       if (accepted?.accepted !== true) throw Error('宿主未确认接收执行指令。');
-      if(reservation)await attemptOp(cwd,'settleQuick',{workflowId,stage,revision:reservation.revision,requestId,state:'sent'});
+      if(reservation){const settled=await attemptOp(cwd,'settleQuick',{workflowId,stage,revision:reservation.revision,requestId,state:'sent'});try{await attemptOp(cwd,'setContext',{workflowId,stage,revision:settled.revision,contextHash:executionHash})}catch{/* context was already injected; hash is bookkeeping */}}
       return { sessionId, requestId };
     },
     // Send user-provided content (e.g. the stage-1 requirement) to the stage session.

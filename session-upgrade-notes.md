@@ -1,5 +1,7 @@
 # 阶段独立会话升级工作记录（会话执行已接入；页面嵌入冒烟失败已回滚，待诊断）
 
+> 历史记录：本文保留当时的排障和安全设计背景。文中提到的根目录阶段会话实验原型及其专属测试后来已清理，不能视为当前插件实现；当前代码以 `src/host/` 为准。
+
 ## 已核实
 
 - 普通 DSH Session 可由 `sessionController.create({cwd})` 创建，`prompt` 是接收确认而不是执行完成；`cancel` 只请求终止当前 turn。
@@ -26,7 +28,7 @@
 - 2026-12-06 精简（用户确认五项全删）：工作台回归"工作流管理＋内嵌对话"。删除 embed 开关/只读 StageTranscript/「在 DSH 中打开」跳转按钮/input-required 横幅/DSH 会话状态卡 sessionCard/会话面板「研发工作台」节（路径1/2）。阶段页面恒左右分栏：左工作流管理独立滚动，右恒嵌入原生聊天（未启动显示占位）。后台对账保留：collectSession 轮询捕获结果→docs→review；mount effect 对 started attempt 自动恢复 collectSession（取代手动查询）；input-required 改为 continue 持续轮询（用户在嵌入聊天原生处理审批/提问后会话继续）；failed 清 sessionJob 使 start 可重跑；sessionJob 仅用于 start 门控不再渲染。删除 resumeSession/cancelSession（按钮已删）、session-panel.part.js、session-transcript.part.js。Host session/locate op 与 findAttemptBySession 保留但已无前端调用（无害）。两层嵌入机制/安全 retain/高度链零改动。A2 高度链已修（ProjectPanel height:100% 确定＋OFF flexShrink:0＋容器 minHeight:0）。
 - 2026-12-07 工作流重构（用户确认，本地模式选 A）：① 竖向阶段栏——三栏 [rail ~140px | 工作流内容 flex:1 内滚 | 嵌入聊天 flex:1]，高度链保持。② 彻底移除输入簇（需求文本框/策划上传/拖拽区/使用示例文档/各阶段开始按钮/readMd/uploader）；素材一律经聊天 composer 提供。③ 进入未锁定 DSH 阶段自动 session/prepare：幂等复用 attempt，无则 create＋agent.model.select＋agent.inject 注入 buildStageContext（阶段约束＋前序批准文档＋素材经聊天提示），零 prompt/零 turn；失败 fail-closed 标 failed 不伪造。④ 左列「保存本阶段结果」→session/latest 读最新 assistant 正文→校验非空→docs[j]→review→persistWorkflow(next)。⑤ collectSession 自动轮询/startSession/start 移除；reviseCurrentPlan 改为引导聊天；sessionJob 门控防重复 prepare；jobCard/generate 机器保留不触发。Host 新增 prepare/latest op＋4 测试（零 turn/幂等/fail-closed/latest）。保留 locate/findAttemptBySession（无害）。两层嵌入/安全 retain/高度链零破坏。
 - `src/client/session-transcript.part.js`：曾在嵌入接入时删除，回滚后已恢复并重新接入构建；Host `session/transcript` 操作保留。
-- `src/client/interaction.part.js`：保留草稿、未接入；完整嵌入会话已含原生 composer 接管，单独审批交互组件不再需要。
+- `src/client/interaction.part.js`：曾保留未接入草稿，现已清理；完整嵌入会话由原生 composer 接管。
 - 对应 Node 单测只覆盖状态转换、文件快照和事件样本，不证明真实会话、权限、停止或 GUI。
 
 ## 不可降低的安全边界
