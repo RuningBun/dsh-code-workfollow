@@ -128,51 +128,6 @@ export function createStageSessionController({ sessionController, agents, attemp
       if (!attempt) throw Error('阶段会话不存在。');
       return sessionController.state({ sessionId: attempt.sessionId }, signal ?? new AbortController().signal);
     },
-    // Reconcile a reserved quick request only from its exact committed user
-    // message and the terminal event of the same turn; absence stays unknown.
-    async reconcileQuick({ workflowId, stage, cwd, signal }) {
-      const attempt=await loadAttempt(cwd,workflowId,stage);
-      if(!attempt?.quick)throw Error('没有可核对的快速执行请求。');
-      if(['finished','failed'].includes(attempt.quick.state))return attempt.quick;
-      if(typeof sessionController.events!=='function')throw Error('当前 DSH 不支持读取会话记录。');
-      signal??=new AbortController().signal;
-      const events=[];let beforeSeq,hasMore=true,covered=false;
-      for(let count=0;count<20&&hasMore;count++){
-        const page=await sessionController.events({address:{kind:'session',sessionId:attempt.sessionId},maxMessages:200,...(beforeSeq!==undefined?{beforeSeq}:{})},signal);
-        if(!page||!Array.isArray(page.records)||typeof page.hasMore!=='boolean')return {...attempt.quick,state:'unknown'};
-        const rows=page.records.map(row=>row?.event).filter(event=>event&&Number.isSafeInteger(event.seq));
-        if(rows.length!==page.records.length||rows.some(event=>typeof event.type!=='string'||!event.type))return {...attempt.quick,state:'unknown'};
-        events.push(...rows);hasMore=page.hasMore;
-        if(!hasMore)covered=true;
-        if(!rows.length)break;
-        const earliest=Math.min(...rows.map(event=>event.seq));
-        if(beforeSeq!==undefined&&earliest>=beforeSeq)return {...attempt.quick,state:'unknown'};
-        beforeSeq=earliest;
-        if(beforeSeq<=attempt.quick.baseline){covered=true;break}
-      }
-      if(!covered)return {...attempt.quick,state:'unknown'};
-      events.sort((a,b)=>a.seq-b.seq);
-      if(events.some((event,index)=>event.seq<0||(index>0&&event.seq===events[index-1].seq)))return {...attempt.quick,state:'unknown'};
-      const requests=events.filter(event=>event.seq>attempt.quick.baseline&&event.type==='user/message'&&event.data?.source?.rpcId===attempt.quick.requestId);
-      if(requests.length!==1)return {...attempt.quick,state:'unknown'};
-      const request=requests[0];
-      // One turn/start may belong to this request; a second start or another
-      // user message makes any later end ambiguous.
-      const later=events.filter(event=>event.seq>request.seq);
-      const nextUser=later.find(event=>event.type==='user/message');
-      const starts=later.filter(event=>event.type==='turn/start'&&(!nextUser||event.seq<nextUser.seq));
-      const boundary=[nextUser?.seq,starts[1]?.seq].filter(Number.isSafeInteger).reduce((a,b)=>Math.min(a,b),Infinity);
-      const ends=later.filter(event=>event.seq<boundary&&event.type==='turn/end');
-      const end=ends[0];
-      if(starts.length&&end&&starts[0].seq>end.seq)return {...attempt.quick,state:'unknown'};
-      if(end&&ends.length!==1)return {...attempt.quick,state:'unknown'};
-      const kind=end?.data?.reason?.kind;
-      const state=kind==='completed'?'finished':FAILED_TURN_KINDS.has(kind)?'failed':null;
-      if(!state)return {...attempt.quick,state:'unknown'};
-      signal.throwIfAborted();
-      const result=await attemptOp(cwd,'settleQuick',{workflowId,stage,revision:attempt.revision,requestId:attempt.quick.requestId,state});
-      return result.quick;
-    },
     async wait({ workflowId, stage, cwd, afterSeq, timeoutMs, maxMessages, signal }) {
       const attempt = await loadAttempt(cwd, workflowId, stage);
       if (!attempt) throw Error('阶段会话不存在。');
@@ -274,7 +229,6 @@ export function createStageSessionController({ sessionController, agents, attemp
         if(prior.contextHash===contextHash)return { sessionId: prior.sessionId, reused: true, status: prior.status, contextRefreshed:false, contextCurrent:true, context };
         // Never interleave a refresh with an unresolved quick request. The client
         // warns only when the context is known not to be current.
-        if(prior.quick&&['reserved','sent'].includes(prior.quick.state))return { sessionId: prior.sessionId, reused: true, status: prior.status, contextRefreshed:false, contextCurrent:false, context };
         const reusableAgent=agents.get(prior.sessionId);
         if(reusableAgent&&typeof reusableAgent.inject==='function'){
           try{
@@ -342,41 +296,24 @@ export function createStageSessionController({ sessionController, agents, attemp
       const attempt = await loadAttempt(cwd, workflowId, stage);
       if (!attempt) throw Error('请先进入本阶段创建会话，再快速执行。');
       if(typeof stage==='string'&&attempt.status!=='started')throw Error('阶段会话状态未确认，不能快速执行。');
-      if(typeof stage==='string'&&attempt.quick&&['reserved','sent'].includes(attempt.quick.state))throw Error('已有未确认的快速执行请求，请先核对会话。');
       if(typeof stage==='string'&&(!Array.isArray(documents)||!documents.length))throw Error('缺少执行所需的上游产物。');
       const sessionId = attempt.sessionId;
       signal ??= new AbortController().signal;
       const executionContext=typeof stage==='string'?buildStageContext({ stage, definition, rules, documents }):'';
       const executionText=injectedContextText(executionContext,artifactDir)+SAFETY_NOTICE;
-      const executionHash=typeof stage==='string'?contextDigest(executionContext,artifactDir):undefined;
-      let reservation;
-      if(typeof stage==='string'){
-        const state=await sessionController.state({sessionId},signal);
-        if(!Number.isSafeInteger(state.cursor)||state.cursor<0||state.running!==false||!Array.isArray(state.pendingInput)||state.pendingInput.length||!Array.isArray(state.queue)||state.queue.length)throw Error('无法确认会话空闲，未发送执行指令。');
-        reservation=await attemptOp(cwd,'reserveQuick',{workflowId,stage,revision:attempt.revision,requestId:randomUUID(),baseline:state.cursor});
-      }
-      // An injection failure occurs before prompt dispatch. Record that known
-      // failure, but never clear a reservation after prompt has been attempted.
-      try {
-        const agent = agents.get(sessionId);
-        if (agent && typeof agent.inject === 'function') {
-          try { await agent.inject({ id: randomUUID(), role: 'user', content: [{ type: 'text', text: executionText }], source: { kind: 'workbench-stage' } }); }
-          catch (error) { if(typeof stage==='string')throw new Error('无法更新阶段上下文，未发送执行指令。',{cause:error}); }
-        } else if(typeof stage==='string') throw Error('阶段会话未激活，无法更新上下文；未发送执行指令。');
-      } catch(error) {
-        if(reservation)try { await attemptOp(cwd,'settleQuick',{workflowId,stage,revision:reservation.revision,requestId:reservation.quick.requestId,state:'failed'}); }
-        catch { /* Preserve the reservation if its durable transition is uncertain. */ }
-        throw error;
-      }
+      const agent = agents.get(sessionId);
+      if (agent && typeof agent.inject === 'function') {
+        try { await agent.inject({ id: randomUUID(), role: 'user', content: [{ type: 'text', text: executionText }], source: { kind: 'workbench-stage' } }); }
+        catch (error) { if(typeof stage==='string')throw new Error('无法更新阶段上下文，未发送执行指令。',{cause:error}); }
+      } else if(typeof stage==='string') throw Error('阶段会话未激活，无法更新上下文；未发送执行指令。');
       const kickoff = {
-        implementation: '请基于已提供的方案产物开始实际编码实现：逐项落实方案、真实修改相应文件（不要只给示例或占位）。只做编码实现，不要执行方案中的验收或测试验证。改动内容提炼按工作台统一规范归档到注入上下文给出的本阶段产物目录；完成后明确列出实际改动的文件清单。',
+        implementation: '请基于已提供的方案产物实际编码实现。修改前先自行阅读完整方案、适用项目规则和相关代码，检查已有改动，梳理实际入口、调用链、上下游依赖、数据流、状态变化、接口契约和关键边界；结合事实确定受影响位置、实现顺序及兼容和回归风险，在会话中简要说明梳理结果与依据后再动手。不要仅凭方案示例或猜测直接修改；关键流程无法核实、方案与现状冲突或关键业务决策缺失时，停止受影响的实现并说明待确认事项。保护无关既有改动，不擅自扩大方案范围。逐项落实方案、真实修改相应文件（不要只给示例或占位）。只做编码实现，不要执行方案中的验收或测试验证。改动内容提炼按工作台统一规范归档到注入上下文给出的本阶段产物目录；完成后明确列出实际改动的文件清单。',
         acceptance: '请对照已批准方案和代码实现产物，对本次实际改动进行验收：核对是否正确、完整，有无遗漏或越界，检查关键边界与回归风险，并给出明确的验收结论。注入的变更文件清单完整时可用它定位；如果清单缺失或不完整，请直接使用只读 Git 检查（如 git status、git diff，不修改文件）核对本次范围内的实际改动，不得把无关的既有改动归入本次验收。',
         commit: '我已知晓并授权本次本地提交。请先根据工作区实际改动核对授权范围：注入的变更文件清单完整时以其为基础；如果清单缺失或不完整，请直接检查 git status、git diff，并结合已批准方案和实现产物辨别本次改动，绝不能把无关的既有改动一并提交。核对后生成提交说明并仅提交本次授权范围；未经另行明确要求不要推送，不要跳过 hooks 或修改无关配置。',
       }[capability];
-      const requestId = reservation?.quick.requestId??randomUUID();
+      const requestId = randomUUID();
       const accepted = await sessionController.prompt({ sessionId, requestId, mode: 'queue', content: [{ type: 'text', text: kickoff }] }, signal);
       if (accepted?.accepted !== true) throw Error('宿主未确认接收执行指令。');
-      if(reservation){const settled=await attemptOp(cwd,'settleQuick',{workflowId,stage,revision:reservation.revision,requestId,state:'sent'});try{await attemptOp(cwd,'setContext',{workflowId,stage,revision:settled.revision,contextHash:executionHash})}catch{/* context was already injected; hash is bookkeeping */}}
       return { sessionId, requestId };
     },
     // Send user-provided content (e.g. the stage-1 requirement) to the stage session.

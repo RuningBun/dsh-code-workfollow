@@ -5,12 +5,12 @@ import os from 'node:os';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {apply,endpoint} from '../index.js';
-import {initializeDynamicProject} from '../src/host/project-store.js';
+import {initializeDynamicProject,saveDynamicStageDefaults} from '../src/host/project-store.js';
 import {stageAttemptOp} from '../src/host/stage-attempt-store.js';
 
 test('捕获完成正文、去重、无结果与空变更',async t=>{
  const dir=await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()),'auto-capture-'));t.after(()=>fs.rm(dir,{recursive:true,force:true}));
- await initializeDynamicProject(dir);let route,events=[],cursor=10,running=false;
+ await initializeDynamicProject(dir);await saveDynamicStageDefaults(dir,{stageId:'dev-implementation',settings:{artifactDir:'AIWork'}});let route,events=[],cursor=10,running=false;
  const sc={async state(){return {cursor,running,pendingInput:[],queue:[]}},async events(){return {records:events.map(event=>({event})),hasMore:false}}};
  apply({llm:null,effect:fn=>fn(),get:name=>({sessionController:sc,agents:{get:()=>({})},workspaceChanges:{summary:()=>null}})[name],connection:{fetch:{register:r=>{route=r}}}});
  async function invoke(op,input){const req=new Request('http://localhost'+route.path,{method:'POST',body:JSON.stringify({type:'client-request',method:endpoint,rpcId:'t',payload:{op,dir,input}})});return (await(await route.fetch(req)).json()).result}
@@ -24,7 +24,8 @@ test('捕获完成正文、去重、无结果与空变更',async t=>{
  events=[{seq:2,type:'assistant/message',data:{message:{content:[{type:'text',text:'实现结果'}]}}},{seq:3,type:'turn/end',data:{reason:{kind:'completed'}}}];
  const concurrent=await Promise.all([invoke('session/capture-result',input),invoke('session/capture-result',input)]);
  assert.equal(concurrent.filter(x=>x.ok).length,1);
- const result=concurrent.find(x=>x.ok);assert.equal(result.value.status,'captured');assert.equal(result.value.record.state.entries[stage].document.rendered,'实现结果');assert.equal(result.value.record.state.entries[stage].changes.truncated,true);
+ const result=concurrent.find(x=>x.ok);assert.equal(result.value.status,'captured');assert.equal(result.value.record.state.entries[stage].document.rendered,'实现结果');assert.equal(result.value.record.state.entries[stage].document.path,null);assert.equal(result.value.record.state.entries[stage].changes.truncated,true);
+ await assert.rejects(fs.access(path.join(dir,'AIWork')),{code:'ENOENT'});
  assert.equal((await invoke('session/capture-result',input)).ok,false);
  const again=await invoke('session/capture-result',{...input,revision:result.value.record.revision});assert.equal(again.value.status,'already-captured');
  events[0].data.message.content[0].text='不同结果';const settled=await invoke('session/capture-result',{...input,revision:result.value.record.revision});assert.equal(settled.ok,true);assert.equal(settled.value.status,'already-captured');assert.equal(settled.value.record.state.entries[stage].document.rendered,'实现结果');

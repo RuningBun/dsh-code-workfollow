@@ -10,6 +10,7 @@ import { syncArchivedPlanDocuments } from './src/host/plan-document-sync.js';
 import { createWorkflowOperations } from './src/host/workflow-operations.js';
 import { createSessionOperations } from './src/host/session-operations.js';
 import { createWorkflowDeletion } from './src/host/workflow-deletion.js';
+import { listRemoteBranches } from './src/host/remote-branches.js';
 
 const sessionOverlay = '\n\n【真实 DSH 会话执行模式】以下会话约束优先于文档模式中“仅生成文档”的限制。\n'
   + readFileSync(new URL('./docs/stages/session-execution.md', import.meta.url), 'utf8');
@@ -53,6 +54,7 @@ export function apply(ctx) {
     if (['start', 'active', 'status', 'cancel'].includes(op)) return manager.invoke(op, dir, input);
 
     switch (op) {
+      case 'git/remote-branches': await historyOp(dir, 'load', { id: input.workflowId }); return listRemoteBranches(dir);
       case 'history/delete': return deletion.remove(dir, input);
       case 'artifact': return projectOp(dir, 'artifact', input);
       case 'project/inspect-configured': return inspectDynamicProject(dir);

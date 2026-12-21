@@ -54,6 +54,15 @@ test('acceptance and commit can start from implementation evidence even when the
     agents.set(sessionId, { async inject(message) { injected.push({ stage: stage.instanceId, text: message.content.map(block => block.text).join('\n') }); } });
   }
 
+  const implementationSession = randomUUID();
+  await startAttempt(implementation, implementationSession);
+  const implementationRun = await invoke('session/execute', { workflowId: created.id, stage: implementation.instanceId });
+  assert.equal(implementationRun.ok, true);
+  assert.match(prompts.at(-1).text, /修改前先自行阅读完整方案/);
+  assert.match(prompts.at(-1).text, /调用链、上下游依赖、数据流、状态变化、接口契约和关键边界/);
+  assert.match(prompts.at(-1).text, /停止受影响的实现/);
+  assert.match(injected.at(-1).text, /动手修改前必须先自行梳理实际代码流程/);
+
   const acceptanceSession = randomUUID();
   await startAttempt(acceptance, acceptanceSession);
   const acceptanceRun = await invoke('session/execute', { workflowId: created.id, stage: acceptance.instanceId });
@@ -64,12 +73,17 @@ test('acceptance and commit can start from implementation evidence even when the
 
   const commitSession = randomUUID();
   await startAttempt(commit, commitSession);
+  // Existing projects may still have an old unresolved quick field. It must
+  // not block execution after the reconciliation mechanism was removed.
+  const attemptFile = path.join(dir, '.dsh', 'work-follow', 'stage-attempts', `${created.id}-${commit.instanceId}.json`);
+  const oldAttempt = JSON.parse(await fs.readFile(attemptFile, 'utf8'));
+  oldAttempt.quick = { requestId: randomUUID(), state: 'sent', baseline: 0 };
+  await fs.writeFile(attemptFile, JSON.stringify(oldAttempt));
   assert.equal((await invoke('session/execute', { workflowId: created.id, stage: commit.instanceId })).ok, false, 'commit still requires explicit authorization');
   const commitRun = await invoke('session/execute', { workflowId: created.id, stage: commit.instanceId, confirmed: true });
   assert.equal(commitRun.ok, true);
   assert.match(prompts.at(-1).text, /git status/);
   assert.match(prompts.at(-1).text, /绝不能把无关的既有改动一并提交/);
 
-  const attempts = await Promise.all([acceptance, commit].map(stage => stageAttemptOp(dir, 'load', { workflowId: created.id, stage: stage.instanceId })));
-  assert.ok(attempts.every(attempt => attempt.quick?.state === 'sent'), 'both quick requests were actually dispatched');
+  assert.equal(prompts.length, 3, 'all execution requests were dispatched');
 });

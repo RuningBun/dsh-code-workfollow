@@ -18,6 +18,27 @@ function EmbeddedStageConversation({ctx,sessionId,SessionProvider,renderSlot}){
  // looked like re-creation). All are released together when the view unmounts.
  const cache=React.useRef(new Map());
  const [,force]=React.useState(0);
+ const [preview,setPreview]=React.useState(null);
+ const request=React.useRef(null);
+ React.useEffect(()=>{
+  const layout=ctx.get('layout');
+  const clear=()=>{if(layout?.panelInfo?.getSnapshot?.().activePanelId!=='local-dev-workbench'){request.current?.abort();setPreview(null)}};
+  const unsubscribe=layout?.panelInfo?.subscribe?.(clear);
+  return()=>{request.current?.abort();unsubscribe?.()};
+ },[ctx,sessionId]);
+ React.useEffect(()=>{setPreview(null)},[sessionId]);
+ React.useEffect(()=>{
+  if(!preview?.loading)return;
+  const controller=new AbortController();request.current=controller;
+  Promise.resolve().then(()=>{
+   const remote=ctx.remote?.workspaceFiles;
+   if(!remote?.read)throw Error('当前 DSH 未提供会话文件读取接口。');
+   return readWorkbenchPreview((...args)=>remote.read(...args),preview.sessionId,preview.path,controller.signal,page=>{
+    if(!controller.signal.aborted)setPreview(p=>p?{...p,text:page.text,notice:page.notice}:p);
+   });
+  }).then(()=>{if(!controller.signal.aborted)setPreview(p=>p?{...p,loading:false}:p)}).catch(e=>{if(!controller.signal.aborted)setPreview(p=>p?{...p,loading:false,error:(e.message||'文件读取失败。')+' 预览可能不完整。'}:p)});
+  return()=>controller.abort();
+ },[ctx,preview?.sessionId,preview?.path,preview?.loading]);
  React.useEffect(()=>{
   if(!sessionId||!sessions)return;
   if(cache.current.has(sessionId))return;
@@ -40,7 +61,7 @@ function EmbeddedStageConversation({ctx,sessionId,SessionProvider,renderSlot}){
  if(!reference||reference.sessionId!==sessionId)return h('div',{role:'status'},'正在连接阶段会话…');
  // Defensive: never hand React an undefined component type (prior #130 crash).
  if(typeof SessionProvider!=='function'||typeof renderSlot!=='function')return h('div',{role:'alert'},'当前 DSH 未提供会话嵌入渲染位。');
- return h('div',{className:'workbench-native-chat',style:{flex:1,minHeight:0,display:'flex',flexDirection:'column',overflow:'hidden',border:'1px solid var(--dsw-alias-border-l1)',borderRadius:12}},h(SessionProvider,{session:reference},renderSlot('workbench.stage.conversation',{})));
+ return h('div',{style:{flex:1,minHeight:0,minWidth:0,display:'flex',gap:8}},h('div',{className:'workbench-native-chat',onClickCapture:e=>{const layout=ctx.get('layout');if(layout?.panelInfo?.getSnapshot?.().activePanelId!=='local-dev-workbench')return;const target=e.target instanceof Element?e.target.closest('button[title]'):null;if(!target||!e.currentTarget.contains(target))return;const path=target.getAttribute('title');if(!path||target.disabled||!target.matches('[class*="fileLink"],[class*="fileMention"]'))return;e.preventDefault();e.stopPropagation();setPreview({sessionId,path,loading:true})},style:{flex:1,minWidth:0,minHeight:0,display:'flex',flexDirection:'column',overflow:'hidden',border:'1px solid var(--dsw-alias-border-l1)',borderRadius:12}},h(SessionProvider,{session:reference},renderSlot('workbench.stage.conversation',{}))),preview?h('div',{style:{position:'fixed',inset:0,zIndex:1001,background:'rgba(0,0,0,.5)',display:'flex',alignItems:'center',justifyContent:'center',padding:24},onClick:()=>setPreview(null)},h('section',{'aria-label':'工作台文件预览',role:'dialog','aria-modal':true,onClick:e=>e.stopPropagation(),style:{width:'min(900px,100%)',height:'85vh',minWidth:0,minHeight:0,display:'flex',flexDirection:'column',background:'var(--dsw-alias-bg-base)',color:'var(--dsw-alias-label-primary)',border:'1px solid var(--dsw-alias-border-l1)',borderRadius:12,padding:20}},h('div',{style:{display:'flex',gap:8,alignItems:'center'}},h('strong',{style:{flex:1,overflowWrap:'anywhere'}},preview.path),h('button',{type:'button',onClick:()=>setPreview(null)},'关闭')),h(React.Fragment,null,preview.loading?h('p',{role:'status'},'正在读取文件…'):null,preview.error?h('p',{role:'alert'},preview.error):null,preview.notice?h('p',{role:'status'},preview.notice):null,h('pre',{style:{flex:1,minHeight:0,overflow:'auto',whiteSpace:'pre',fontSize:12}},preview.text??'')))):null);
 }
 // Layer 2 occupant: session-scoped standard props are bound by the renderer at
 // this slot position; phase/hero follow the shipped ConversationSlotPanel formula.

@@ -6,7 +6,8 @@ import path from 'node:path';
 export async function executeProject(store,llm,dir,op,input={},control={}){
   if(op==='models')return await modelList(llm);
   if(['inspect','initialize','open','save'].includes(op))return store(dir,op,input);
-  if(op!=='run'||!Number.isInteger(input.stage)||input.stage<0||input.stage>3||typeof input.content!=='string'||!input.content.trim()||typeof input.title!=='string'||input.title.length>160)throw Error('阶段或文档输入无效。');
+  if(op!=='run')throw Error('不支持的项目操作：'+String(op)+'。请检查前后端版本是否一致。');
+  if(!Number.isInteger(input.stage)||input.stage<0||input.stage>3||typeof input.content!=='string'||!input.content.trim()||typeof input.title!=='string'||input.title.length>160)throw Error('阶段或文档输入无效。');
   control.signal?.throwIfAborted();
   control.progress?.('preparing');
   const cfg=await store(dir,'open');control.signal?.throwIfAborted(); const stage=input.stage, model=cfg.stages['stage-'+(stage+1)].model;let content=input.content;

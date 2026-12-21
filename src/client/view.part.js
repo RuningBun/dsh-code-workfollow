@@ -51,7 +51,9 @@ function Workbench({ctx,project,onProject,catalog,workflow,renderFactorySlot,Ses
  const [execBusy,setExecBusy]=React.useState(false);
  const [pushBusy,setPushBusy]=React.useState(false);
  const [planPreview,setPlanPreview]=React.useState(false);
- const [gitPushBusy,setGitPushBusy]=React.useState(false);
+  const [gitPushBusy,setGitPushBusy]=React.useState(false);
+  const [mergeBusy,setMergeBusy]=React.useState(false),[mergeUncertain,setMergeUncertain]=React.useState(false);
+  const remoteBranches=useRemoteBranches(ctx,project.dir,workflow.id,i===3);
  const dRef=React.useRef(d);dRef.current=d;
  const artifactPaths=React.useRef({});
  // Write a stage artifact to its configured artifactDir (overwrites the same file
@@ -122,7 +124,7 @@ function Workbench({ctx,project,onProject,catalog,workflow,renderFactorySlot,Ses
   finally{setPushBusy(false)}
  }
  // Stage-4 git push: explicit authorization, then instruct the session to push.
- async function pushChanges(){
+  async function pushChanges(){
   if(gitPushBusy||i!==3||selected.model==='local:template')return;
   const ok=await confirm({title:'推送到远程',message:'将授权本阶段会话把已提交的改动推送到远程仓库（git push）。请确认改动已提交、分支正确。继续吗？',confirmLabel:'授权推送'});
   if(!ok)return;
@@ -130,7 +132,15 @@ function Workbench({ctx,project,onProject,catalog,workflow,renderFactorySlot,Ses
   try{await projectAPI(ctx,'session/send',project.dir,{workflowId:workflow.id,stage:3,text:'我已知晓并授权本次推送。请把已提交的改动推送到远程仓库（git push）：推送前确认当前分支与远程跟踪分支，推送后报告实际结果；不要强制推送，除非我另行明确要求。'});note('已发送推送指令，请在右侧会话查看结果。')}
   catch(e){note('推送指令发送失败：'+(e?.message||'未知错误'))}
   finally{setGitPushBusy(false)}
- }
+  }
+  async function createMergeRequest(){
+   if(mergeBusy||mergeUncertain||i!==3||selected.model==='local:template'||!stageSessionId)return;
+   const selectedBranch=remoteBranches.selected;if(!selectedBranch){note('请选择远端目标分支。');return}const {branch:target,remote}=selectedBranch;
+   setMergeBusy(true);
+   try{const ok=await confirm({title:'发起远端合并请求',message:'授权本阶段会话以当前分支为源，向「'+remote+' / '+target+'」发起远端合并请求。不会推送或执行合并。继续吗？',confirmLabel:'授权发起'});if(!ok)return;
+    await projectAPI(ctx,'session/send',project.dir,{workflowId:workflow.id,stage:3,text:mergeRequestInstruction(target,remote)});note('已发送合并请求指令，请在右侧会话查看实际结果。');
+   }catch(e){setMergeUncertain(true);note('合并请求指令状态未确认，请核对会话及远端请求，勿重复发送：'+(e.message||'未知错误'))}finally{setMergeBusy(false)}
+  }
  // Keep the active stage's artifact in sync with its session.
  React.useEffect(()=>{
   if(!stageSessionId)return;
@@ -175,8 +185,8 @@ function Workbench({ctx,project,onProject,catalog,workflow,renderFactorySlot,Ses
  // Bottom: passive hint only. Artifacts are captured automatically; stages switch freely via the rail.
  const requirementCard=i===0?el('aside',{...card,flex:'1 1 320px'},head('需求输入 · 方案分析'),small('粘贴策划需求文档或手动输入需求内容，推送到右侧对话生成方案。'),h('textarea',{value:d.source,rows:10,'aria-label':'需求内容',placeholder:'在此粘贴策划需求文档，或手动输入需求内容…',style:field,onChange:e=>patch({source:e.target.value})}),actions(h('label',{style:{...field,width:'auto',cursor:'pointer',display:'inline-flex',alignItems:'center',gap:6}},'导入文档',h('input',{type:'file',accept:'.md,.markdown,.txt',style:{display:'none'},onChange:e=>{importRequirement(e.target.files?.[0]);e.target.value=''}}))),small('当前需求约 '+Math.ceil(new TextEncoder().encode(d.source||'').length/1024)+' KiB · 上限 512 KiB')):null;
  const execBtn=(selected.model!=='local:template')?h('button',{type:'button',disabled:(i===0?pushBusy:execBusy)||!!busy||!stageSessionId||(i===0&&!(d.source||'').trim()),onClick:i===0?pushRequirement:quickExecute,style:{font:'inherit',fontSize:13,fontWeight:600,padding:'8px 16px',borderRadius:8,cursor:'pointer',border:'1px solid var(--dsw-alias-state-business-primary)',background:'var(--dsw-alias-state-business-primary)',color:'var(--dsw-alias-bg-base)'}},(i===0?pushBusy:execBusy)?'正在发送…':(i===0?'快速执行 · 生成方案':execLabels[i])):null;
- const gitPushBtn=(i===3&&selected.model!=='local:template')?h('button',{type:'button',disabled:gitPushBusy||!!busy||!stageSessionId,onClick:pushChanges,style:{font:'inherit',fontSize:13,fontWeight:600,padding:'8px 16px',borderRadius:8,cursor:'pointer',border:'1px solid var(--dsw-alias-border-l2)',background:'transparent',color:'var(--dsw-alias-label-primary)'}},gitPushBusy?'正在推送…':'推送到远程'):null;
- const footer=el('div',{display:'grid',gap:12,position:'sticky',bottom:0,background:color('bg-base'),borderTop:edge,padding:'12px 0 4px'},el('div',{display:'flex',gap:8,flexWrap:'wrap',alignItems:'center'},execBtn,gitPushBtn),small(storable?'每阶段的最新回复会自动记录为该阶段产物，供后续阶段作为上下文使用；全部自动保存，保存失败会提示重试。':'浏览器无法缓存编辑，保存失败时请留意提示。'));
+ const gitPushBtn=(i===3&&selected.model!=='local:template')?h('button',{type:'button',disabled:gitPushBusy||!!busy||!stageSessionId,onClick:pushChanges,style:{font:'inherit',fontSize:13,fontWeight:600,padding:'8px 16px',borderRadius:8,cursor:'pointer',border:'1px solid var(--dsw-alias-border-l2)',background:'transparent',color:'var(--dsw-alias-label-primary)'}},gitPushBusy?'正在推送…':'快速执行 · 推送到远程'):null;
+  const footer=el('div',{display:'grid',gap:12,position:'sticky',bottom:0,background:color('bg-base'),borderTop:edge,padding:'12px 0 4px'},el('div',{display:'flex',gap:8,flexWrap:'wrap',alignItems:'center'},execBtn,gitPushBtn),i===3&&selected.model!=='local:template'?el('div',{display:'grid',gap:8},h(RemoteBranchSelector,{data:remoteBranches,disabled:mergeBusy,field}),actions(btn('发起远端合并',createMergeRequest,mergeBusy||mergeUncertain||!stageSessionId||!remoteBranches.selected),mergeUncertain?btn('已核对会话及远端请求',()=>{setMergeUncertain(false);note('请仅在确认未发起请求后重新发送。')}):null)):null,small(storable?'每阶段的最新回复会自动记录为该阶段产物，供后续阶段作为上下文使用；全部自动保存，保存失败会提示重试。':'浏览器无法缓存编辑，保存失败时请留意提示。'));
  const preview=planPreview&&d.docs[0]?h('div',{style:{position:'fixed',inset:0,zIndex:1001,background:'rgba(0,0,0,.5)',display:'flex',alignItems:'center',justifyContent:'center',padding:24},onClick:()=>setPlanPreview(false)},h('section',{role:'dialog','aria-modal':'true','aria-label':'执行方案',onClick:e=>e.stopPropagation(),style:{width:'min(900px,100%)',maxHeight:'85vh',background:color('bg-base'),color:fg,border:edge,borderRadius:12,padding:20,display:'flex',flexDirection:'column',gap:12}},h('div',{style:{...flow,justifyContent:'space-between'}},h('strong',null,'执行方案'),h('button',{type:'button',onClick:()=>setPlanPreview(false)},'关闭')),d.docs[0].path?small('文件：'+d.docs[0].path):small('方案仅保存在工作流中，尚未归档文件。'),h('pre',{style:{whiteSpace:'pre-wrap',overflowWrap:'anywhere',overflow:'auto',margin:0,font:'inherit',fontSize:13}},d.docs[0].rendered))):null;
   // Always split: left workflow management scrolls independently; right native chat fills height (placeholder before the stage starts).
  return el('section',{color:fg,padding:'16px clamp(16px,3vw,40px)',display:'flex',flexDirection:'column',gap:16,flex:1,minHeight:0},h('style',null,WB_CSS),titleRow,el('div',{display:'flex',gap:16,flex:1,minHeight:0},stageRail,el('div',{flex:1,minWidth:0,minHeight:0,overflow:'auto',display:'grid',gap:16,alignContent:'start'},notices,stageCols,requirementCard,jobCard,footer),el('div',{flex:3,minWidth:0,minHeight:0,display:'flex',flexDirection:'column'},stageSessionId?h(EmbeddedStageConversation,{ctx,sessionId:stageSessionId,SessionProvider,renderSlot}):h('div',{style:{flex:1,minHeight:0,display:'flex',alignItems:'center',justifyContent:'center',border:'1px dashed '+color('border-l1'),borderRadius:12,color:soft,padding:16,textAlign:'center'}},selected.model==='local:template'?'本地模式不创建会话：请在左侧选择一个 DSH 模型，会自动应用到所有阶段':'进入本阶段后自动创建会话，在此对话'))),confirmDialog,preview);

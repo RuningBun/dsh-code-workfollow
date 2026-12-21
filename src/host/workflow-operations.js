@@ -37,6 +37,7 @@ export function createWorkflowOperations({ sessionController, isDeleting }) {
   if(!binding||binding.status!=='started'||binding.sessionId!==latest.sessionId||after.running!==false||!Array.isArray(after.pendingInput)||after.pendingInput.length||!Array.isArray(after.queue)||after.queue.length||after.cursor!==current.cursor)throw Error('会话状态已变化或无法确认，请重新选择结果。');
   const rechecked=await historyOp(dir,'load',{id:input.workflowId});
   if(rechecked.revision!==record.revision)throw Error('工作流已更改，请重新读取后选择结果。');
+  if(stage.capability==='implementation')return {path:null};
   return createDynamicArtifact(dir,(await effectiveSettings(dir,record,input.stage)).artifactDir,record.name+' · '+stage.name,latest.text);
  }
  /** 读取项目内方案快照，供用户核对后再保存。 */
@@ -116,7 +117,7 @@ export function createWorkflowOperations({ sessionController, isDeleting }) {
    }
    const rechecked=await historyOp(dir,'load',{id:input.workflowId});
    if(rechecked.revision!==record.revision)throw Error('工作流已更改，请重新读取。');
-   const artifact=await createDynamicArtifact(dir,(await effectiveSettings(dir,record,input.stage)).artifactDir,record.name+' · '+stage.name,latest.text);
+   const artifact=stage.capability==='implementation'?{path:null}:await createDynamicArtifact(dir,(await effectiveSettings(dir,record,input.stage)).artifactDir,record.name+' · '+stage.name,latest.text);
    const state={...record.state,entries:{...record.state.entries,[input.stage]:{...entry,status:'review',document:{path:artifact.path,rendered:latest.text},...(changes?{changes}:{})}}};
    try{return {status:'captured',record:await historyOp(dir,'save',{id:input.workflowId,revision:record.revision,state})}}
    catch(e){throw Error('结果文件与工作流未能同时保存，请先核对工作流'+(artifact.path?'及已创建文件：'+artifact.path:'')+'。原因：'+(e.message||'保存失败'))}

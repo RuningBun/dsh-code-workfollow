@@ -7,17 +7,20 @@ const React=require('react'), h=React.createElement;
 ${(await readFile(path('./src/shared/plan-revision.js'),'utf8')).replace('export function revisePlan','function revisePlan')}
 ${(await readFile(path('./src/shared/history-policy.js'),'utf8')).replaceAll('export function ','function ')}
 ${(await readFile(path('./src/shared/session-output.js'),'utf8')).replaceAll('export function ','function ')}
-${(await readFile(path('./src/shared/stage-settings.js'),'utf8')).replaceAll('export const ','const ').replaceAll('export function ','function ')}
+ ${(await readFile(path('./src/shared/stage-settings.js'),'utf8')).replaceAll('export const ','const ').replaceAll('export function ','function ')}
+ ${(await readFile(path('./src/shared/merge-request.js'),'utf8')).replaceAll('export function ','function ')}
+ ${(await readFile(path('./src/shared/workbench-preview-reader.js'),'utf8')).replaceAll('export async function ','async function ')}
 ${await readFile(path('./src/client/confirm.part.js'),'utf8')}
 ${await readFile(path('./src/client/history.part.js'),'utf8')}
 ${await readFile(path('./src/client/sidebar-navigation.part.js'),'utf8')}
 ${await readFile(path('./src/client/project.part.js'),'utf8')}
 
 
-${await readFile(path('./src/client/embedded-session.part.js'),'utf8')}
+ ${await readFile(path('./src/client/embedded-session.part.js'),'utf8')}
+ ${await readFile(path('./src/client/remote-branches.part.js'),'utf8')}
 ${await readFile(path('./src/client/dynamic-workflow.part.js'),'utf8')}
 ${view}
-return {inject:['slots','layout','locale','uiWorkspace','workspaces','connection','remote','remote.desktopFiles','sessions'],apply(ctx){
+return {inject:['slots','layout','locale','uiWorkspace','workspaces','connection','remote','remote.desktopFiles','remote.workspaceFiles','sessions'],apply(ctx){
 const ns='local-dev-workbench', panel='local-dev-workbench';
 ctx.effect(()=>ctx.locale.register(ns,'en',{entry:'Development workbench',back:'Back to conversation'}));
 ctx.effect(()=>ctx.locale.register(ns,'zh',{entry:'研发工作台',back:'返回会话'}));

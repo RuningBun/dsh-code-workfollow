@@ -7,6 +7,7 @@ function ProjectPanel({ctx,ws,allowPick,allowRegister,allowOpenPath,renderFactor
  const [nav,setNav]=React.useState(()=>navigationTarget());
  React.useEffect(()=>subscribeNavigation(()=>setNav(navigationTarget())),[subscribeNavigation,navigationTarget]);
  const lastKey='dev-workbench.last-project.v1';
+ const lastWorkflowKey=dir=>'dev-workbench.last-workflow.v1:'+dir;
  function saveLast(dir){try{localStorage.setItem(lastKey,dir);return true}catch{return false}}
  function loadLast(){try{return localStorage.getItem(lastKey)}catch{return null}}
  const page=project?'workbench':draft?'setup':'open';React.useEffect(()=>{onNavigationLock(!!workflow);return()=>onNavigationLock(false)},[!!workflow,onNavigationLock]);
@@ -16,11 +17,32 @@ function ProjectPanel({ctx,ws,allowPick,allowRegister,allowOpenPath,renderFactor
   if(navigationTarget())return;
   const dir=loadLast();if(!dir)return;
   const generation=++restoreGeneration.current;setRestoring(true);setOpening(true);status('正在恢复上次打开的项目…');
-  projectAPI(ctx,'project/inspect-configured',dir).then(snapshot=>{if(restoreGeneration.current!==generation)return;if(!snapshot?.dir||snapshot.version!==3||snapshot.initialized!==true)throw Error('项目配置不可用');setPath(snapshot.dir);select(snapshot);status('')}).catch(e=>{if(restoreGeneration.current!==generation)return;status('');fail('无法恢复上次项目（'+dir+'），请重新选择：'+(e.message||'项目不可用'))}).finally(()=>{if(restoreGeneration.current===generation){setOpening(false);setRestoring(false)}});
+  (async()=>{
+   try{
+    const snapshot=await projectAPI(ctx,'project/inspect-configured',dir);
+    if(restoreGeneration.current!==generation)return;
+    if(!snapshot?.dir||snapshot.version!==3||snapshot.initialized!==true)throw Error('项目配置不可用');
+    setPath(snapshot.dir);select(snapshot);
+    let id=null;try{id=localStorage.getItem(lastWorkflowKey(snapshot.dir))}catch{}
+    if(id){
+     status('正在恢复上次打开的工作流…');
+     try{
+      const record=await projectAPI(ctx,'history/load',snapshot.dir,{id});
+      if(restoreGeneration.current!==generation)return;
+      if(!record||record.id!==id||record.version!==2)throw Error('工作流身份或版本不受支持');
+      setWorkflow(record);
+     }catch(e){
+      if(restoreGeneration.current!==generation)return;
+      setHistoryWarning('项目已恢复，但无法打开上次工作流，请从列表选择：'+(e.message||'读取失败'));
+     }
+    }
+    if(restoreGeneration.current===generation)status('');
+   }catch(e){if(restoreGeneration.current!==generation)return;status('');fail('无法恢复上次项目（'+dir+'），请重新选择：'+(e.message||'项目不可用'))}
+   finally{if(restoreGeneration.current===generation){setOpening(false);setRestoring(false)}}
+  })();
   return()=>{restoreGeneration.current++};
  },[ctx]);
- const lastWorkflowKey=dir=>'dev-workbench.last-workflow.v1:'+dir;
- // 只有用户显式选择工作流时才进入详情，打开项目始终先显示列表。
+ // 记录用户最后一次显式打开的工作流，供下次进入工作台恢复。
  function openWorkflow(r){try{if(project)localStorage.setItem(lastWorkflowKey(project.dir),r.id)}catch{} setWorkflow(r)}
   React.useEffect(()=>{if(!nav)return;let alive=true;const generation=++restoreGeneration.current;setOpening(true);fail('');status('正在打开工作区…');(async()=>{try{await flushWorkflowRef.current?.();const snapshot=await projectAPI(ctx,'project/inspect-configured',nav.dir);if(!alive||generation!==restoreGeneration.current)return;setWorkflow(null);setDraft(null);setPath(snapshot.dir);if(!snapshot.initialized){setDraft(snapshot);select(null);return}let record=null;if(nav.id){record=await projectAPI(ctx,'history/load',snapshot.dir,{id:nav.id});if(record.version!==2)throw Error('工作流版本不受支持。')}if(!alive||generation!==restoreGeneration.current)return;commitProject(snapshot);if(record){try{localStorage.setItem(lastWorkflowKey(snapshot.dir),record.id)}catch{}setWorkflow(record)}}catch(e){if(alive)fail('打开失败：'+(e.message||'未知错误'))}finally{if(alive){setOpening(false);status('');consumeNavigation();setNav(null)}}})();return()=>{alive=false}},[nav,ctx]);
  function commitProject(snapshot){if(!saveLast(snapshot.dir))setRememberWarning('项目已打开，但浏览器无法保存上次项目，下次需要重新选择。');else setRememberWarning('');select(snapshot)}

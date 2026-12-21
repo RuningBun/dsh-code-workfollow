@@ -31,7 +31,6 @@ export function createWorkflowDeletion({ ctx, manager }) {
         let attempt = null;
         try { attempt = await stageAttemptOp(dir, 'load', { workflowId: input.id, stage }); }
         catch (error) { if (error?.code !== 'ATTEMPT_NOT_FOUND') throw error; }
-        if (attempt?.quick && ['reserved', 'sent'].includes(attempt.quick.state)) throw Error('存在未确认的快捷请求，请先核对后再删除工作流。');
         if (attempt?.sessionId) bound.push(attempt.sessionId);
       }
       const failed = await archiveSessions(bound);

@@ -121,7 +121,6 @@ async function sessionStart(dir,input){
   if(op==='session/wait')return c.wait({workflowId:input.workflowId,stage:input.stage,cwd:dir,afterSeq:input.afterSeq,timeoutMs:input.timeoutMs,maxMessages:input.maxMessages});
   if(op==='session/cancel')return c.cancel({workflowId:input.workflowId,stage:input.stage,cwd:dir});
   if(op==='session/attempt')return c.attempt({workflowId:input.workflowId,stage:input.stage,cwd:dir});
-  if(op==='session/reconcile-quick')return c.reconcileQuick({workflowId:input.workflowId,stage:input.stage,cwd:dir});
   if(op==='session/prepare')return sessionPrepare(dir,input);
   if(op==='session/execute')return sessionExecute(dir,input);
   if(op==='session/send')return sessionSend(dir,input);

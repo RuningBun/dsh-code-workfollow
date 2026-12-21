@@ -1,6 +1,6 @@
 // New-format workbench is kept separate until its full Host lifecycle is ready.
 function DynamicWorkbench({ctx,project,workflow,catalog,SessionProvider,renderSlot,onCloseWorkflow,leaveRef,flushRef,onProject}){
- const [state,setState]=React.useState(workflow.state),[revision,setRevision]=React.useState(workflow.revision),[error,setError]=React.useState(''),[busy,setBusy]=React.useState(false),[sessionId,setSessionId]=React.useState(null),[sessionError,setSessionError]=React.useState(''),[retrySession,setRetrySession]=React.useState(0),[quickPending,setQuickPending]=React.useState(false),[contextNotice,setContextNotice]=React.useState(''),[stageContext,setStageContext]=React.useState(''),[modelDraft,setModelDraft]=React.useState(''),[artifactDraft,setArtifactDraft]=React.useState(''),[candidate,setCandidate]=React.useState(null),[defaultModelDraft,setDefaultModelDraft]=React.useState('local:template'),[defaultArtifactDraft,setDefaultArtifactDraft]=React.useState(''),[defaultsSaving,setDefaultsSaving]=React.useState(false),[defaultsNotice,setDefaultsNotice]=React.useState('');
+ const [state,setState]=React.useState(workflow.state),[revision,setRevision]=React.useState(workflow.revision),[error,setError]=React.useState(''),[busy,setBusy]=React.useState(false),[sessionId,setSessionId]=React.useState(null),[sessionError,setSessionError]=React.useState(''),[retrySession,setRetrySession]=React.useState(0),[contextNotice,setContextNotice]=React.useState(''),[stageContext,setStageContext]=React.useState(''),[modelDraft,setModelDraft]=React.useState(''),[artifactDraft,setArtifactDraft]=React.useState(''),[candidate,setCandidate]=React.useState(null),[defaultModelDraft,setDefaultModelDraft]=React.useState('local:template'),[defaultArtifactDraft,setDefaultArtifactDraft]=React.useState(''),[defaultsSaving,setDefaultsSaving]=React.useState(false),[defaultsNotice,setDefaultsNotice]=React.useState('');
  const active=state.flow.stages.find(item=>item.instanceId===state.currentStageId);
  const entry=active?state.entries[active.instanceId]:null;
  const resolved=effectiveStageSettings(entry,active?.stageId,project.stageDefaults??{});
@@ -13,7 +13,8 @@ function DynamicWorkbench({ctx,project,workflow,catalog,SessionProvider,renderSl
  const stateRef=React.useRef(workflow.state),revisionRef=React.useRef(workflow.revision),savedStateRef=React.useRef(workflow.state);
  const pendingSaveRef=React.useRef(null),saveWaitersRef=React.useRef([]),saveLoopRef=React.useRef(null);
  const [backgroundSaving,setBackgroundSaving]=React.useState(false);
- const [confirm,confirmDialog]=useConfirm();
+  const [confirm,confirmDialog]=useConfirm();
+  const remoteBranches=useRemoteBranches(ctx,project.dir,workflow.id,active?.capability==='commit');
  const [requirement,setRequirement]=React.useState(''),[planPath,setPlanPath]=React.useState(''),[planPreview,setPlanPreview]=React.useState(null),[sendUncertain,setSendUncertain]=React.useState(false),[planNotice,setPlanNotice]=React.useState('');
  const requirementDirty=active?.capability==='plan'&&requirement!==(entry?.requirement??'');
  function adoptServerRecord(record){
@@ -83,7 +84,7 @@ function DynamicWorkbench({ctx,project,workflow,catalog,SessionProvider,renderSl
  },[project.stageDefaults]);
  React.useEffect(()=>{setRequirement(entry?.requirement??'');setPlanPath('');setPlanPreview(null);setSendUncertain(false);setPlanNotice('')},[active?.instanceId]);
  React.useEffect(()=>{
-  let alive=true;setSessionId(null);setSessionError('');setQuickPending(false);setError('');setContextNotice('');setStageContext('');
+  let alive=true;setSessionId(null);setSessionError('');setError('');setContextNotice('');setStageContext('');
   if(!active||resolved.model==='local:template')return;
   const stageId=active.instanceId;
   projectAPI(ctx,'session/attempt',project.dir,{workflowId:workflow.id,stage:stageId}).then(async attempt=>{
@@ -99,7 +100,7 @@ function DynamicWorkbench({ctx,project,workflow,catalog,SessionProvider,renderSl
    if(!alive)return;
    if(result.reused){const split=resolved.model.indexOf(':');const selected=await projectAPI(ctx,'session/model',project.dir,{workflowId:workflow.id,stage:stageId,provider:resolved.model.slice(0,split),model:resolved.model.slice(split+1)});if(selected?.synced!==true||selected.sessionId!==result.sessionId)throw Error('无法确认会话模型，请核对后重试。')}
    if(!alive)return;
-   setSessionId(result.sessionId);setStageContext(result.context??'');if(result.reused&&result.contextCurrent===false)setContextNotice('未能自动刷新当前会话上下文；请在对话中明确提供最新版本，或重新进入本阶段重试。');if(latestAttempt.quick&&['reserved','sent'].includes(latestAttempt.quick.state)){setQuickPending(true);setError('此阶段存在尚未确认的快捷请求，请先核对原生会话，勿重复执行。')}
+   setSessionId(result.sessionId);setStageContext(result.context??'');if(result.reused&&result.contextCurrent===false)setContextNotice('未能自动刷新当前会话上下文；请在对话中明确提供最新版本，或重新进入本阶段重试。');
   }).catch(e=>{if(alive)setSessionError(e.message||'会话准备失败。')});
   return()=>{alive=false};
  },[ctx,project.dir,workflow.id,active?.instanceId,resolved.model,resolved.artifactDir,originalPlanPath,retrySession]);
@@ -114,17 +115,6 @@ function DynamicWorkbench({ctx,project,workflow,catalog,SessionProvider,renderSl
    const loadedEntry=result.state.entries[result.state.currentStageId],loadedStage=result.state.flow.stages.find(stage=>stage.instanceId===result.state.currentStageId),loaded=effectiveStageSettings(loadedEntry,loadedStage?.stageId,project.stageDefaults??{});
    adoptServerRecord(result);setRequirement(loadedEntry.requirement??'');setModelDraft(loaded.model);setArtifactDraft(loaded.artifactDir??'');setCandidate(null);uncertain.current=false;
   }catch(e){uncertain.current=true;setError('重新读取失败：'+(e.message||'未知错误')+'。请重试并核对磁盘状态。')}
-  finally{saving.current=false;setBusy(false)}
- }
- // Query durable events instead of treating a network timeout as a failed turn.
- async function reconcileQuick(){
-  if(!active||busy||saving.current||!quickPending)return;
-  saving.current=true;setBusy(true);setError('');
-  try{
-   const result=await projectAPI(ctx,'session/reconcile-quick',project.dir,{workflowId:workflow.id,stage:active.instanceId});
-   const terminal=result?.state==='finished'||result?.state==='failed';setQuickPending(!terminal);
-   setError(!terminal?'尚无法确认快捷请求结果，请继续核对原生会话，勿重复执行。':'快捷请求已核对：'+(result.state==='finished'?'已完成':'已失败')+'。');
-  }catch(e){setQuickPending(true);setError('核对失败：'+(e.message||'未知错误')+'。请求结果仍未确认，请继续核对。')}
   finally{saving.current=false;setBusy(false)}
  }
  // Re-read the server workflow before dispatching to a prepared stage. A newer
@@ -144,21 +134,21 @@ function DynamicWorkbench({ctx,project,workflow,catalog,SessionProvider,renderSl
  }
  // 执行阶段操作前刷新前置上下文；提交动作需要明确授权。
  async function quickExecute(){
-  if(!active||busy||actionGate.current||!sessionId||quickPending||uncertain.current)return;
+  if(!active||busy||actionGate.current||!sessionId||uncertain.current)return;
   try{if(dirty||requirementDirty)await flushAllStages();else await waitForPendingSaves();if(uncertain.current)throw Error('保存结果不确定，请先重新读取工作流核对。')}catch(e){setError(e.message);return}
   actionGate.current=true;setBusy(true);
   if(active.capability==='commit'){
    const ok=await confirm({title:'提交改动文件',message:'将授权本阶段会话执行本地提交。请先核对变更范围；不会自动推送。继续吗？',confirmLabel:'授权提交'});
    if(!ok){actionGate.current=false;setBusy(false);return}
   }
-  setError('');setQuickPending(true);
+  setError('');
   try{await verifiedActionTarget('工作流或会话已变化，未发送执行指令。');await projectAPI(ctx,'session/execute',project.dir,{workflowId:workflow.id,stage:active.instanceId,confirmed:active.capability==='commit'});setError('执行指令已发送，请在右侧会话查看进度；完成后核对请求状态。')}
-  catch(e){try{const attempt=await projectAPI(ctx,'session/attempt',project.dir,{workflowId:workflow.id,stage:active.instanceId});setQuickPending(!!attempt?.quick&&['reserved','sent'].includes(attempt.quick.state));setError((attempt?.quick&&['reserved','sent'].includes(attempt.quick.state)?'执行状态未确认，请先核对请求与会话：':'执行失败：')+(e.message||'未知错误'))}catch{setError('执行状态可能未确认，请先核对请求与会话，勿重复执行：'+(e.message||'未知错误'))}}
+  catch(e){setError('执行请求未确认：'+(e.message||'未知错误')+'。请查看右侧会话，确认实际结果后再操作。')}
   finally{actionGate.current=false;setBusy(false)}
  }
  // 推送必须另行取得用户授权，不把提交授权扩展为远程推送。
- async function pushChanges(){
-  if(!active||active.capability!=='commit'||busy||actionGate.current||!sessionId||sendUncertain||quickPending||uncertain.current)return;
+  async function pushChanges(){
+  if(!active||active.capability!=='commit'||busy||actionGate.current||!sessionId||sendUncertain||uncertain.current)return;
   actionGate.current=true;setBusy(true);
   const ok=await confirm({title:'推送到远程',message:'将授权本阶段会话推送已提交改动。请确认分支和远程仓库正确；不会授权强制推送。继续吗？',confirmLabel:'授权推送'});
   if(!ok){actionGate.current=false;setBusy(false);return}
@@ -237,6 +227,19 @@ function DynamicWorkbench({ctx,project,workflow,catalog,SessionProvider,renderSl
    if(field==='model')setModelDraft(resolved.defaultModel);else setArtifactDraft(resolved.defaultArtifactDir??'');
   }
  }
+  async function createMergeRequest(){
+   if(!active||active.capability!=='commit'||busy||actionGate.current||!sessionId||sendUncertain||uncertain.current)return;
+   const selectedBranch=remoteBranches.selected;if(!selectedBranch){setError('请选择远端目标分支。');return}const {branch:target,remote}=selectedBranch;
+   actionGate.current=true;setBusy(true);
+   try{
+    const ok=await confirm({title:'发起远端合并请求',message:'授权本阶段会话以当前分支为源，向「'+remote+' / '+target+'」发起远端合并请求。不会推送或执行合并。继续吗？',confirmLabel:'授权发起'});
+    if(!ok)return;
+    setError('');await verifiedActionTarget('工作流或会话已变化，未发送合并请求指令。');
+    await projectAPI(ctx,'session/send',project.dir,{workflowId:workflow.id,stage:active.instanceId,text:mergeRequestInstruction(target,remote)});
+    setError('已发送合并请求指令，请在右侧会话查看实际结果。');
+   }catch(e){setSendUncertain(true);setError('合并请求指令状态未确认，请核对会话及远端请求，勿重复发送：'+(e.message||'未知错误'))}
+   finally{actionGate.current=false;setBusy(false)}
+  }
  async function saveProjectStageDefaults(clear=false){
   if(!active||busy||saving.current||defaultsSaving||dirty)return;
   if(uncertain.current){setError('保存状态不确定，请先重新读取工作流。');return}
@@ -329,7 +332,7 @@ function DynamicWorkbench({ctx,project,workflow,catalog,SessionProvider,renderSl
  const planStage=state.flow.stages.find(stage=>stage.capability==='plan'&&state.entries[stage.instanceId]?.document?.rendered),planDoc=planStage?state.entries[planStage.instanceId].document:null;
  const title=el('div',{...flow,gap:12,justifyContent:'space-between'},el('h1',{margin:0,fontSize:18,fontWeight:600,lineHeight:1.3,color:fg},'【'+workflow.name+'】'),planDoc?h('button',{type:'button',onClick:()=>setShowPlan(true),title:planDoc.path||'方案仅保存在工作流中',style:{font:'inherit',fontSize:13,padding:'6px 10px',borderRadius:8,cursor:'pointer'}},'执行方案：'+(planDoc.path?.split(/[\\/]/).pop()||'查看方案')):small('暂无执行方案'));
  const rail=el('nav',{display:'flex',flexDirection:'column',gap:8,width:148,flex:'none',minHeight:0,overflow:'auto',padding:'0 0 8px'},...state.flow.stages.map((stage,index)=>h('button',{key:stage.instanceId,type:'button',className:'wb-rail',disabled:busy,'aria-current':stage.instanceId===active.instanceId?'step':undefined,onClick:()=>switchStage(stage.instanceId),style:{display:'grid',gap:2,textAlign:'left',cursor:'pointer',padding:'8px 10px',borderRadius:8,border:'1px solid '+color(stage.instanceId===active.instanceId?'border-l2':'border-l1'),borderLeft:stage.instanceId===active.instanceId?'3px solid '+ac:edge,background:color(stage.instanceId===active.instanceId?'bg-layer-2':'bg-layer-1'),color:stage.instanceId===active.instanceId?ac:fg}},el('span',{fontSize:11,letterSpacing:.5,color:stage.instanceId===active.instanceId?ac:soft},(index+1).toString().padStart(2,'0')+' / '+state.flow.stages.length.toString().padStart(2,'0')),el('span',{fontSize:13,fontWeight:600},stage.name))));
- const notices=h(React.Fragment,null,error?h('div',{role:'alert'},error,uncertain.current?btn('重新读取工作流',reloadState):null):null,quickPending?h('div',{role:'status'},'快捷请求尚待核对。',btn('核对快捷请求',reconcileQuick)):null,contextNotice?h('div',{role:'status'},contextNotice):null,contextNotice&&stageContext?h('details',null,h('summary',null,'查看当前可用阶段上下文'),pre(stageContext)):null);
+ const notices=h(React.Fragment,null,error?h('div',{role:'alert'},error,uncertain.current?btn('重新读取工作流',reloadState):null):null,contextNotice?h('div',{role:'status'},contextNotice):null,contextNotice&&stageContext?h('details',null,h('summary',null,'查看当前可用阶段上下文'),pre(stageContext)):null);
  const options=[{id:'local:template',label:'本地模式 · 不创建会话'},...(catalog??[])];if(modelDraft&&!options.some(item=>item.id===modelDraft))options.push({id:modelDraft,label:modelDraft});
  const settings=el('section',card,
   head('阶段设置 · '+active.name),
@@ -348,7 +351,7 @@ function DynamicWorkbench({ctx,project,workflow,catalog,SessionProvider,renderSl
  // Draft fields stay enabled while background saves are pending, so typing never loses focus.
  const requirementCard=active.capability==='plan'?el('aside',{...card,flex:'1 1 320px'},head('需求输入 · '+active.name),small('粘贴策划需求文档或手动输入需求内容，推送到右侧对话生成方案。'),h('textarea',{value:requirement,rows:10,'aria-label':'需求内容',placeholder:'在此粘贴需求文档，或手动输入需求内容…',style:field,onChange:e=>setRequirement(e.target.value)}),actions(h('label',{style:{...field,width:'auto',cursor:'pointer',display:'inline-flex',alignItems:'center',gap:6}},'导入文档',h('input',{type:'file',accept:'.md,.markdown,.txt',style:{display:'none'},disabled:busy,onChange:e=>{importRequirement(e.target.files?.[0]);e.target.value=''}}))),small('当前需求约 '+Math.ceil(new TextEncoder().encode(requirement).length/1024)+' KiB · 上限 512 KiB'),head('选择项目中已有方案'),h('label',{style:{display:'grid',gap:4}},small('项目内 Markdown 文件路径'),h('input',{style:field,value:planPath,onChange:e=>{setPlanPath(e.target.value);setPlanPreview(null)},placeholder:'例如 AIPlan/方案.md'})),actions(btn('查看方案',inspectPlan,dirty||!planPath.trim()||!!entry.document)),entry.document?small('本阶段已有结果，不能覆盖。'):null,planPreview?el('div',card,small(planPreview.path),pre(planPreview.text),actions(btn('确认采纳此方案',selectPlan))):null,planNotice?h('p',{role:'status'},planNotice):null):null;
  const labels={implementation:'快速执行 · 按方案实现',acceptance:'快速执行 · 验收改动',commit:'快速执行 · 提交改动'},execute=active.capability==='plan'?sendRequirement:quickExecute,execLabel=active.capability==='plan'?'快速执行 · 生成方案':labels[active.capability];
- const footer=el('div',{display:'grid',gap:12,position:'sticky',bottom:0,background:color('bg-base'),borderTop:edge,padding:'12px 0 4px'},actions(execLabel&&resolved.model!=='local:template'?h('button',{type:'button',disabled:busy||!sessionId||quickPending||sendUncertain||(active.capability==='plan'&&!requirement.trim()),onClick:execute,style:{font:'inherit',fontSize:13,fontWeight:600,padding:'8px 16px',borderRadius:8,cursor:'pointer',border:'1px solid var(--dsw-alias-state-business-primary)',background:'var(--dsw-alias-state-business-primary)',color:'var(--dsw-alias-bg-base)'}},execLabel):null,active.capability==='commit'&&resolved.model!=='local:template'?btn('推送到远程',pushChanges,!sessionId||sendUncertain||quickPending):null,active.capability==='plan'?h('label',{style:{...field,width:'auto',cursor:busy?'default':'pointer'}},'导入已有方案',h('input',{type:'file',accept:'.md,.markdown,.txt',style:{display:'none'},disabled:busy||dirty||requirementDirty||!!entry.document,onChange:e=>{importPlan(e.target.files?.[0]);e.target.value=''}})):null,sendUncertain?btn('已核对会话',()=>{setSendUncertain(false);setPlanNotice('请仅在确认会话未收到后重新发送。');setError('请仅在确认会话未收到指令后重新发送。')}):null),small((backgroundSaving?'后台保存中… ':'')+'阶段配置和需求草稿只在发生修改时保存：切换阶段时后台保存，执行操作前或关闭工作流时检查并保存所有阶段；未修改不会写入。阶段设置只保存本工作流的覆盖值，未覆盖时跟随项目默认。保存未确认时请重新读取并核对。'));
+  const footer=el('div',{display:'grid',gap:12,position:'sticky',bottom:0,background:color('bg-base'),borderTop:edge,padding:'12px 0 4px'},actions(execLabel&&resolved.model!=='local:template'?h('button',{type:'button',disabled:busy||!sessionId||sendUncertain||(active.capability==='plan'&&!requirement.trim()),onClick:execute,style:{font:'inherit',fontSize:13,fontWeight:600,padding:'8px 16px',borderRadius:8,cursor:'pointer',border:'1px solid var(--dsw-alias-state-business-primary)',background:'var(--dsw-alias-state-business-primary)',color:'var(--dsw-alias-bg-base)'}},execLabel):null,active.capability==='commit'&&resolved.model!=='local:template'?btn('快速执行 · 推送到远程',pushChanges,!sessionId||sendUncertain):null,active.capability==='plan'?h('label',{style:{...field,width:'auto',cursor:busy?'default':'pointer'}},'导入已有方案',h('input',{type:'file',accept:'.md,.markdown,.txt',style:{display:'none'},disabled:busy||dirty||requirementDirty||!!entry.document,onChange:e=>{importPlan(e.target.files?.[0]);e.target.value=''}})):null,sendUncertain?btn('已核对会话',()=>{setSendUncertain(false);setPlanNotice('请仅在确认会话未收到后重新发送。');setError('请仅在确认会话及远端操作结果后重新发送。')}):null),active.capability==='commit'&&resolved.model!=='local:template'?el('div',{display:'grid',gap:8},h(RemoteBranchSelector,{data:remoteBranches,disabled:busy,field}),actions(btn('发起远端合并',createMergeRequest,!sessionId||sendUncertain||!remoteBranches.selected))):null,small((backgroundSaving?'后台保存中… ':'')+'阶段配置和需求草稿只在发生修改时保存：切换阶段时后台保存，执行操作前或关闭工作流时检查并保存所有阶段；未修改不会写入。阶段设置只保存本工作流的覆盖值，未覆盖时跟随项目默认。保存未确认时请重新读取并核对。'));
  const preview=showPlan&&planDoc?h('div',{style:{position:'fixed',inset:0,zIndex:1001,background:'rgba(0,0,0,.5)',display:'flex',alignItems:'center',justifyContent:'center',padding:24},onClick:()=>setShowPlan(false)},h('section',{role:'dialog','aria-modal':'true','aria-label':'执行方案',onClick:e=>e.stopPropagation(),style:{width:'min(900px,100%)',maxHeight:'85vh',background:color('bg-base'),color:fg,border:edge,borderRadius:12,padding:20,display:'flex',flexDirection:'column',gap:12}},el('div',{...flow,justifyContent:'space-between'},h('strong',null,'执行方案'),h('button',{type:'button',onClick:()=>setShowPlan(false)},'关闭')),planDoc.path?small('文件：'+planDoc.path):small('方案仅保存在工作流中，尚未归档文件。'),h('pre',{style:{whiteSpace:'pre-wrap',overflowWrap:'anywhere',overflow:'auto',margin:0,font:'inherit',fontSize:13}},planDoc.rendered))):null;
  return el('section',{color:fg,padding:'16px clamp(16px,3vw,40px)',display:'flex',flexDirection:'column',gap:16,flex:1,minHeight:0},h('style',null,css),title,el('div',{display:'flex',gap:16,flex:1,minHeight:0},rail,el('div',{flex:1,minWidth:0,minHeight:0,overflow:'auto',display:'grid',gap:16,alignContent:'start'},notices,settings,requirementCard,footer),el('div',{flex:3,minWidth:0,minHeight:0,display:'flex',flexDirection:'column'},sessionId?h(EmbeddedStageConversation,{ctx,sessionId,SessionProvider,renderSlot}):h('div',{role:sessionError?'alert':'status',style:{flex:1,minHeight:0,display:'flex',alignItems:'center',justifyContent:'center',border:'1px dashed '+color('border-l1'),borderRadius:12,color:soft,padding:16,textAlign:'center'}},sessionError?h(React.Fragment,null,'阶段会话准备失败：'+sessionError,' ',btn('重试连接',()=>setRetrySession(value=>value+1))):resolved.model==='local:template'?'本地模式不创建会话：请在左侧选择并保存 DSH 模型':'正在准备阶段会话…'))),confirmDialog,preview);
 }
