@@ -69,7 +69,20 @@ test('acceptance and commit can start from implementation evidence even when the
   assert.equal(acceptanceRun.ok, true);
   assert.match(prompts.at(-1).text, /git status/);
   assert.match(prompts.at(-1).text, /不得把无关的既有改动归入本次验收/);
+  assert.match(prompts.at(-1).text, /主动执行权限允许、环境具备且安全可行的必要测试/);
+  assert.match(prompts.at(-1).text, /等待完成、核对退出码与结果/);
+  assert.match(prompts.at(-1).text, /未经授权不执行有破坏性/);
+  assert.match(prompts.at(-1).text, /识别当前项目的目标平台和运行环境/);
+  assert.match(prompts.at(-1).text, /确认命令与项目配置、依赖及实际工具链兼容/);
+  assert.match(prompts.at(-1).text, /不要假定通用工具可替代项目实际使用的验证流程/);
+  assert.doesNotMatch(prompts.at(-1).text, /Cocos|\btsc\b/i);
   assert.match(injected.at(-1).text, /IMPLEMENTATION_MARKER/);
+  assert.match(injected.at(-1).text, /验收是主动执行验证/);
+  assert.match(injected.at(-1).text, /先确认验证环境与命令适用性/);
+  assert.match(injected.at(-1).text, /识别目标平台和运行环境/);
+  assert.doesNotMatch(injected.at(-1).text, /Cocos|\btsc\b/i);
+  assert.match(injected.at(-1).text, /不要未经证据把所有错误归因为环境/);
+  assert.match(injected.at(-1).text, /实际运行、构建或特定场景确实因权限、环境、设备/);
 
   const commitSession = randomUUID();
   await startAttempt(commit, commitSession);
