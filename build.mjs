@@ -1,12 +1,8 @@
 // Assemble a dependency-free DSH client artifact.
 import { readFile, writeFile } from 'node:fs/promises';
 const path = name => new URL(name, import.meta.url);
-const view = await readFile(path('./src/client/view.part.js'), 'utf8');
 const client = `window.__ModuleLoader__.load({id:'@local/dev-workbench',factory(require){
 const React=require('react'), h=React.createElement;
-${(await readFile(path('./src/shared/plan-revision.js'),'utf8')).replace('export function revisePlan','function revisePlan')}
-${(await readFile(path('./src/shared/history-policy.js'),'utf8')).replaceAll('export function ','function ')}
-${(await readFile(path('./src/shared/session-output.js'),'utf8')).replaceAll('export function ','function ')}
  ${(await readFile(path('./src/shared/stage-settings.js'),'utf8')).replaceAll('export const ','const ').replaceAll('export function ','function ')}
  ${(await readFile(path('./src/shared/merge-request.js'),'utf8')).replaceAll('export function ','function ')}
  ${(await readFile(path('./src/shared/workbench-preview-reader.js'),'utf8')).replaceAll('export async function ','async function ')}
@@ -19,7 +15,6 @@ ${await readFile(path('./src/client/project.part.js'),'utf8')}
  ${await readFile(path('./src/client/embedded-session.part.js'),'utf8')}
  ${await readFile(path('./src/client/remote-branches.part.js'),'utf8')}
 ${await readFile(path('./src/client/dynamic-workflow.part.js'),'utf8')}
-${view}
 return {inject:['slots','layout','locale','uiWorkspace','workspaces','connection','remote','remote.desktopFiles','remote.workspaceFiles','sessions'],apply(ctx){
 const ns='local-dev-workbench', panel='local-dev-workbench';
 ctx.effect(()=>ctx.locale.register(ns,'en',{entry:'Development workbench',back:'Back to conversation'}));

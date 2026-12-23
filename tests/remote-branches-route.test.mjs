@@ -4,7 +4,6 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { apply, endpoint } from '../index.js';
-import { executeProject } from '../src/host/bridge.js';
 
 test('remote branch requests reach their own handler, not stage validation', async t => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'workbench-route-'));
@@ -21,5 +20,10 @@ test('remote branch requests reach their own handler, not stage validation', asy
 });
 
 test('unsupported operations report a version mismatch instead of stage validation', async () => {
-  await assert.rejects(executeProject(() => {}, null, 'p', 'unknown/op'), /不支持的项目操作.*版本是否一致/);
+  let route;
+  apply({ llm: null, effect() {}, connection: { fetch: { register(value) { route = value; } } } });
+  const response = await route.fetch(new Request('http://localhost/api/' + endpoint, {
+    method: 'POST', body: JSON.stringify({ type:'client-request', method:endpoint, rpcId:'test', payload:{op:'unknown/op',dir:'p',input:{}} }),
+  }));
+  assert.match((await response.json()).result.error.message, /不支持的工作台操作.*版本是否一致/);
 });

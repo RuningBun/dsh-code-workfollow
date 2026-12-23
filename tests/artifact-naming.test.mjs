@@ -51,3 +51,14 @@ test('title naming sanitizes unsafe characters, strips a duplicate extension and
   const disabled = await createDynamicArtifact(dir, null, '不归档', '# 任意标题\n\n正文');
   assert.equal(disabled.path, null);
 });
+
+test('artifact creation rejects linked directories and preserves existing files', async t => {
+  const dir = await project(t), outside = await project(t);
+  const existing = path.join(dir, 'keep.md');
+  await fs.writeFile(existing, 'unchanged');
+  await fs.symlink(outside, path.join(dir, 'linked'), 'junction');
+  await assert.rejects(createDynamicArtifact(dir, 'linked/output', '标题', '# 标题'), /链接|普通目录/);
+  await assert.rejects(createDynamicArtifact(dir, '../outside', '标题', '# 标题'));
+  assert.equal(await fs.readFile(existing, 'utf8'), 'unchanged');
+  assert.deepEqual(await fs.readdir(outside), ['.dsh']);
+});

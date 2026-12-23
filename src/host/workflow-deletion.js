@@ -2,7 +2,7 @@ import { historyOp } from './history-store.js';
 import { stageAttemptOp } from './stage-attempt-store.js';
 
 /** Serialize destructive workflow deletion and archive bound sessions first. */
-export function createWorkflowDeletion({ ctx, manager }) {
+export function createWorkflowDeletion({ ctx }) {
   let deleting = false;
 
   async function archiveSessions(ids) {
@@ -23,9 +23,8 @@ export function createWorkflowDeletion({ ctx, manager }) {
     if (deleting) throw Error('工作流正在删除，请稍后重试。');
     deleting = true;
     try {
-      if (manager.invoke('active', dir).state !== 'none') throw Error('项目有运行中的任务，请等待任务结束后再删除。');
       const record = await historyOp(dir, 'load', { id: input.id });
-      const stages = record.version === 2 ? record.state.flow.stages.map(stage => stage.instanceId) : [0, 1, 2, 3];
+      const stages = record.state.flow.stages.map(stage => stage.instanceId);
       const bound = [];
       for (const stage of stages) {
         let attempt = null;

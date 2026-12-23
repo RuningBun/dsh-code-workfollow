@@ -219,6 +219,8 @@ test('the archived original plan path is injected so revisions update the origin
   assert.equal(first.ok, true);
   assert.equal(calls.injected.length, 1);
   assert.equal(calls.injected[0].text.includes('【本阶段原始方案文件】'), false, 'no original file exists before archival');
+  assert.match(calls.injected[0].text, /目标与业务规则 → 当前实现与改动范围 → 实施步骤 → 验收标准/);
+  assert.match(calls.injected[0].text, /位置｜当前行为｜本次处理/);
 
   const folder = path.join(dir, 'AIPlan');
   await fs.mkdir(folder, { recursive: true });

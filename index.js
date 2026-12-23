@@ -1,7 +1,6 @@
 import { readFileSync } from 'node:fs';
-import { projectOp, initializeDynamicProject, inspectDynamicProject, saveDynamicStageDefaults } from './src/host/project-store.js';
-import { executeProject } from './src/host/bridge.js';
-import { createTaskManager } from './src/host/task-manager.js';
+import { initializeDynamicProject, inspectDynamicProject, saveDynamicStageDefaults } from './src/host/project-store.js';
+import { modelList } from './src/host/bridge.js';
 import { historyOp } from './src/host/history-store.js';
 import { stageAttemptOp } from './src/host/stage-attempt-store.js';
 import { createStageSessionController } from './src/host/stage-session-controller.js';
@@ -19,9 +18,7 @@ export const inject = ['connection', 'llm'];
 export const endpoint = 'localDevWorkbench/project';
 
 export function apply(ctx) {
-  const manager = createTaskManager(projectOp, ctx.llm);
-  const deletion = createWorkflowDeletion({ ctx, manager });
-  ctx.effect(() => () => manager.dispose());
+  const deletion = createWorkflowDeletion({ ctx });
 
   function sessionController() {
     const sc = ctx.get('sessionController');
@@ -47,16 +44,13 @@ export function apply(ctx) {
   });
 
   async function dispatch(op, dir, input) {
-    if (op === 'run') throw Error('阶段任务必须通过可停止的任务入口启动。');
     if (op === 'history/create') throw Error('请使用服务端流程配置创建工作流。');
-    if (op === 'start' && deletion.isDeleting()) throw Error('工作流正在删除，请稍后重试。');
     if (op?.startsWith('session/')) return sessions.sessionOp(op, dir, input);
-    if (['start', 'active', 'status', 'cancel'].includes(op)) return manager.invoke(op, dir, input);
 
     switch (op) {
       case 'git/remote-branches': await historyOp(dir, 'load', { id: input.workflowId }); return listRemoteBranches(dir);
       case 'history/delete': return deletion.remove(dir, input);
-      case 'artifact': return projectOp(dir, 'artifact', input);
+      case 'models': return modelList(ctx.llm);
       case 'project/inspect-configured': return inspectDynamicProject(dir);
       case 'project/initialize-configured': return initializeDynamicProject(dir);
       case 'project/stage-default-save': return saveDynamicStageDefaults(dir, input);
@@ -72,7 +66,7 @@ export function apply(ctx) {
       case 'history/load': return syncArchivedPlanDocuments(dir, await historyOp(dir, 'load', input));
       default:
         if (op?.startsWith('history/')) return historyOp(dir, op.slice(8), input);
-        return executeProject(projectOp, ctx.llm, dir, op, input);
+        throw Error('不支持的工作台操作：'+String(op)+'。请检查前后端版本是否一致。');
     }
   }
 

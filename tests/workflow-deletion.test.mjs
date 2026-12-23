@@ -31,7 +31,6 @@ test('deletion archives bound sessions before removing workflow and attempts', a
   const archived = [];
   const deletion = createWorkflowDeletion({
     ctx: { get: () => ({ async archiveSession(id, options) { archived.push({ id, options }); } }) },
-    manager: { invoke: () => ({ state: 'none' }) },
   });
   assert.deepEqual(await deletion.remove(dir, { id: record.id }), { id: record.id, deleted: true });
   assert.deepEqual(archived, [{ id: sessionId, options: { stopActivity: true } }]);
@@ -48,7 +47,6 @@ test('archive failure preserves the workflow and rejects concurrent deletion', a
   const started = new Promise(resolve => { entered = resolve; });
   const deletion = createWorkflowDeletion({
     ctx: { get: () => ({ async archiveSession() { entered(); await gate; throw Error('归档失败'); } }) },
-    manager: { invoke: () => ({ state: 'none' }) },
   });
   const first = deletion.remove(dir, { id: record.id });
   await started;
